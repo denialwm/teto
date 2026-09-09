@@ -1,3 +1,5 @@
+// Modified by the Droidloom contributors in 2026; see Git history and NOTICE.
+
 /*
  * Copyright (C) 2026 utzcoz
  *
@@ -1709,4 +1711,3 @@
     }
     as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
   }
-

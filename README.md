@@ -1,4 +1,38 @@
-# Berberis
+# teto
+
+**Translation Engine with Target Optimization**
+
+Teto is Droidloom's ARM64-to-x86_64 translation engine, derived from
+[DigitalisX64](https://github.com/DigitalisX64/platform_frameworks_libs_binary_translation)
+and [AOSP Berberis](https://android.googlesource.com/platform/frameworks/libs/binary_translation/).
+It translates ARM64 Android native code while using Android's NativeBridge
+integration. The name is inspired by Kasane Teto; this is an independent
+software project and does not claim affiliation or endorsement.
+
+Our development branch is `droidloom`. Its changes include Android-compatible
+memory reservations, FPCR rounding corrections, ARM64 breakpoint/ptrace support,
+and guest JNI function-table isolation. Compatibility remains experimental;
+passing tests and individual app launches do not establish complete ARM64
+architectural correctness.
+
+For Droidloom builds and integration, see the
+[Droidloom build guide](https://github.com/denialwm/droidloom/blob/main/docs/BUILDING.md).
+Existing `berberis_*` build targets, library filenames, symbols and properties
+remain unchanged for compatibility. The repository name does not change the
+Android source path `frameworks/libs/binary_translation`.
+
+## License and provenance
+
+The original Git history and applicable upstream notices are retained. See
+[LICENSE](LICENSE), [NOTICE](NOTICE), and the notices in individual files.
+Droidloom's translator modifications are identified in the affected files and
+Git history; the name change does not imply authorship of upstream code.
+
+## Upstream Berberis documentation
+
+The following documentation is retained from upstream. Its RISC-V examples
+describe AOSP Berberis, not Teto's ARM64 integration. This README was extended
+by the Droidloom contributors in 2026.
 
 Dynamic binary translator to run Android apps with riscv64 native code on x86_64 devices or emulators.
 

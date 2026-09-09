@@ -1,3 +1,5 @@
+// Modified by the Droidloom contributors in 2026; see Git history and NOTICE.
+
 /*
  * Copyright (C) 2015 The Android Open Source Project
  *
