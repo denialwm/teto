@@ -168,6 +168,8 @@ std::string ToString(ConfigFlag flag) {
       return "disable-ir-check";
     case kGlibcHostThreadIdHandoff:
       return "glibc-host-thread-id-handoff";
+    case kAndroidMmapNoreserve:
+      return "android-mmap-noreserve";
     // endregion
     case kNumConfigFlags:
       break;

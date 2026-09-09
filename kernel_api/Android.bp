@@ -179,6 +179,7 @@ cc_test_library {
     srcs: [
         "arm64/futex_eintr_test.cc",
         "arm64/mmap_bss_zero_test.cc",
+        "arm64/mmap_noreserve_test.cc",
         "arm64/seccomp_neuter_test.cc",
     ],
     header_libs: [

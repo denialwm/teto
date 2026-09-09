@@ -81,6 +81,10 @@ enum ConfigFlag {
   // host seeds a synthetic bionic pthread record in the guest-state slot and
   // hands it over from there. Never set it on a real bionic host.
   kGlibcHostThreadIdHandoff,
+  // Android's init enables vm.overcommit_memory=1. A container must not change
+  // that host-global policy; opt in to equivalent private anonymous guest
+  // reservations using MAP_NORESERVE instead. Strict host overcommit still wins.
+  kAndroidMmapNoreserve,
   // endregion
   kNumConfigFlags
 };

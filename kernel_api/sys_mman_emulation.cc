@@ -30,6 +30,7 @@
 // endregion
 
 #include "berberis/base/mmap.h"
+#include "berberis/base/config_globals.h"
 #include "berberis/base/prctl_helpers.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_os_primitives/guest_map_shadow.h"
@@ -68,6 +69,14 @@ void UpdateGuestProt(int guest_prot, void* addr, size_t length) {
 // it might pick up an already obsolete code.
 
 void* MmapForGuest(void* addr, size_t length, int prot, int flags, int fd, off64_t offset) {
+  // Android applications can reserve arenas larger than RAM plus swap because
+  // Android init selects overcommit mode 1. Preserve that behavior per mapping
+  // when running inside a desktop container, without changing the host sysctl.
+  // File-backed and shared mappings retain their original accounting semantics.
+  if (IsConfigFlagSet(kAndroidMmapNoreserve) &&
+      (flags & MAP_ANONYMOUS) && (flags & MAP_TYPE) == MAP_PRIVATE) {
+    flags |= MAP_NORESERVE;
+  }
   void* result = mmap64(addr, length, ToHostProt(prot), flags, fd, offset);
   if (result != MAP_FAILED) {
     UpdateGuestProt(prot, result, length);
