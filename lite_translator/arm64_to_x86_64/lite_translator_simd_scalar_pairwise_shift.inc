@@ -241,7 +241,7 @@
     // destination xmm, so a full 128-bit Movdqu store delivers
     // Vd[15:0]=result and Vd[127:16]=0.
     if (args.is_fp16) {
-      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{0});
+      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{4});
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
     } else {
       as_.Pxor(xmm_b, xmm_b);

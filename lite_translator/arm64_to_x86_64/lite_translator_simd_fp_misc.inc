@@ -162,7 +162,7 @@
         SimdRegister xmm_res = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
                                               xmm_d_fp16, xmm_sign_fp16,
                                               xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{0});
+        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{4});
         // Vcvtps2ph(xmm,xmm,0) auto-zeroes the upper 64 bits.
         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res);
       } else {
@@ -179,7 +179,7 @@
         SimdRegister xmm_res1 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
                                                xmm_d_fp16, xmm_sign_fp16,
                                                xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{0});
+        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{4});
         as_.Movdqa(xmm_lo_save_fp16, xmm_res1);
 
         // Pass 2 (high 4 FP16 lanes): re-read each operand at +8.
@@ -194,7 +194,7 @@
         SimdRegister xmm_res2 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
                                                xmm_d_fp16, xmm_sign_fp16,
                                                xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{0});
+        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{4});
         as_.Pslldq(xmm_res2, int8_t{8});
         as_.Por(xmm_res2, xmm_lo_save_fp16);
         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res2);
@@ -490,7 +490,7 @@
         SimdRegister xmm_res = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
                                               xmm_d_fp16, xmm_sign_fp16,
                                               xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{0});
+        as_.Vcvtps2ph(xmm_res, xmm_res, int8_t{4});
         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res);
       } else {
         // .8H indexed: 4 output pairs (lanes 0..7). Two passes.
@@ -504,7 +504,7 @@
         SimdRegister xmm_res1 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
                                                xmm_d_fp16, xmm_sign_fp16,
                                                xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{0});
+        as_.Vcvtps2ph(xmm_res1, xmm_res1, int8_t{4});
         as_.Movdqa(xmm_lo_save_fp16, xmm_res1);
 
         as_.Movq(xmm_n_fp16, {.base = Assembler::rbp, .disp = src_n_off_fp16 + 8});
@@ -517,7 +517,7 @@
         SimdRegister xmm_res2 = emit_fp32_core(xmm_n_fp16, xmm_m_fp16,
                                                xmm_d_fp16, xmm_sign_fp16,
                                                xmm_lane_fp16);
-        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{0});
+        as_.Vcvtps2ph(xmm_res2, xmm_res2, int8_t{4});
         as_.Pslldq(xmm_res2, int8_t{8});
         as_.Por(xmm_res2, xmm_lo_save_fp16);
         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off_fp16}, xmm_res2);

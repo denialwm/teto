@@ -570,7 +570,7 @@
       // = 0.  Storing the full 128 bits gives the correct Hd layout
       // (result in bits[15:0], all other bits zero).
       as_.Vcvtpd2ps(xmm_a, xmm_a);
-      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{0});
+      as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{4});
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
       return;
     }

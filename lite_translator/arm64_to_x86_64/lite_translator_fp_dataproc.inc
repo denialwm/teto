@@ -41,24 +41,19 @@
     //   FCVT between precisions : interpreter (different dst layouts).
     //
     // ROUNDSS / ROUNDSD imm[3:0]:
-    //   bit 3   : SAE (suppress all FP exceptions)
-    //   bit 2   : 1 -> route rounding through MXCSR.RC (NEVER set here;
-    //             Berberis doesn't sync MXCSR.RC with guest FPCR.RMode)
+    //   bit 3   : suppress precision (inexact) exception
+    //   bit 2   : 1 -> use MXCSR.RC, synchronized with guest FPCR.RMode
     //   bits[1:0] : rounding mode when bit 2 == 0:
     //     00 = RNE (FRINTN)
     //     01 = -inf (FRINTM)
     //     10 = +inf (FRINTP)
     //     11 = zero (FRINTZ)
-    //   FRINTX uses current FPCR (assume default RNE) and signals Inexact
-    //     -> imm 0x00.
-    //   FRINTI uses current FPCR without raising Inexact -> imm 0x08
-    //     (SAE + RNE).  Berberis doesn't track FPSR yet, so the SAE bit
-    //     is documentary; setting it keeps the lowering spec-faithful.
+    //   FRINTX uses current FPCR and signals Inexact -> imm 0x04.
+    //   FRINTI uses current FPCR without raising Inexact -> imm 0x0c.
     //
     // The F16C round-trip is exact for FP16 FSQRT / FRINT* because
     // binary32's 24-bit mantissa fully covers a single-rounding narrowing
-    // from any FP16 unary result; the only rounding is at VCVTPS2PH (RNE,
-    // matching ARM default FPCR.RMode=0).
+    // from any FP16 unary result. VCVTPS2PH uses the guest rounding mode.
 
     int32_t src_offset = VRegOffset(args.rn);
     int32_t dst_offset = VRegOffset(args.rd);
@@ -150,7 +145,7 @@
         as_.Vcvtph2ps(xmm_val, xmm_val);
         as_.Addss(xmm_val, xmm_half);
         as_.Roundss(xmm_val, xmm_val, int8_t{0x03});  // truncate toward 0
-        as_.Vcvtps2ph(xmm_val, xmm_val, int8_t{0});
+        as_.Vcvtps2ph(xmm_val, xmm_val, int8_t{4});
         as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_val);
         return;
       }
@@ -163,8 +158,8 @@
         case 0b001001: round_imm = 0x02; break;     // FRINTP
         case 0b001010: round_imm = 0x01; break;     // FRINTM
         case 0b001011: round_imm = 0x03; break;     // FRINTZ
-        case 0b001110: round_imm = 0x00; break;     // FRINTX
-        case 0b001111: round_imm = 0x08; break;     // FRINTI
+        case 0b001110: round_imm = 0x04; break;     // FRINTX
+        case 0b001111: round_imm = 0x0c; break;     // FRINTI
         default:
           // Unknown FP16 unary opcode -> interpreter.
           success_ = false;
@@ -181,7 +176,7 @@
       } else {
         as_.Roundss(xmm, xmm, round_imm);
       }
-      as_.Vcvtps2ph(xmm, xmm, int8_t{0});
+      as_.Vcvtps2ph(xmm, xmm, int8_t{4});
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm);
       return;
     }
@@ -263,23 +258,16 @@
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
       return;
     }
-    // FCVT Hd, Sn / FCVT Hd, Dn — narrow to half.  Needs F16C for VCVTPS2PH.
-    // For FP64 source, first narrow double->single via CVTSD2SS into a
-    // zeroed XMM, then VCVTPS2PH narrows single->half and zeroes upper 64.
+    // FCVT Hd, Sn — narrow to half using guest rounding. F16C cannot narrow
+    // FP64 directly: FP64 -> FP32 -> FP16 introduces double rounding near
+    // half midpoints. Leave FCVT Hd,Dn to the exact interpreter conversion.
     if (args.opcode == 0b000111) {
-      if (!host_platform::kHasF16C) { success_ = false; return; }
+      if (is_double || !host_platform::kHasF16C) { success_ = false; return; }
       SimdRegister xmm_src = AllocTempSimdReg();
       SimdRegister xmm_dst = AllocTempSimdReg();
       if (!success()) { return; }
-      if (is_double) {
-        as_.Movsd(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
-        as_.Pxor(xmm_dst, xmm_dst);
-        as_.Cvtsd2ss(xmm_dst, xmm_src);            // single in xmm_dst lane 0
-        as_.Vcvtps2ph(xmm_dst, xmm_dst, int8_t{0}); // half in xmm_dst lane 0
-      } else {
-        as_.Movss(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
-        as_.Vcvtps2ph(xmm_dst, xmm_src, int8_t{0}); // half in xmm_dst lane 0
-      }
+      as_.Movss(xmm_src, {.base = Assembler::rbp, .disp = src_offset});
+      as_.Vcvtps2ph(xmm_dst, xmm_src, int8_t{4}); // MXCSR rounding
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_offset}, xmm_dst);
       return;
     }
@@ -437,8 +425,8 @@
       case 0b001001: round_imm = 0x02; break;     // FRINTP
       case 0b001010: round_imm = 0x01; break;     // FRINTM
       case 0b001011: round_imm = 0x03; break;     // FRINTZ
-      case 0b001110: round_imm = 0x00; break;     // FRINTX
-      case 0b001111: round_imm = 0x08; break;     // FRINTI
+      case 0b001110: round_imm = 0x04; break;     // FRINTX
+      case 0b001111: round_imm = 0x0c; break;     // FRINTI
       default:
         // Unknown FP unary opcode -> interpreter.
         success_ = false;
@@ -485,12 +473,12 @@
   //   PINSRW [src] -> XMM lane0       (load the 16-bit half, upper lanes zero)
   //   VCVTPH2PS XMM, XMM              (widen 4 halves->4 singles; lanes 1-3 are zero)
   //   <op>SS    XMM, XMM              (perform the binary op in single precision)
-  //   VCVTPS2PH XMM, XMM, imm=0       (narrow back, RNE, ignore MXCSR)
+  //   VCVTPS2PH XMM, XMM, imm=4       (narrow back using guest FPCR via MXCSR)
   //   MOVDQU [dst], XMM               (store 128 bits: result in low 16, rest zero)
   //
   // The round-trip is exact for FADD/FSUB/FMUL/FDIV because binary32's 24-bit
   // mantissa fully covers a single-rounding narrowing from any FP16 op result.
-  // RNE matches the ARM default rounding mode (FPCR.RMode=0, ties-to-even).
+  // Both the arithmetic and narrowing follow the guest FPCR rounding mode.
   // F16C is part of the IvyBridge+ baseline; bail to interpreter if absent.
   void FpDataProc2(const Decoder::FpDataProc2Args& args) {
     // Only handle single (ftype=00), double (ftype=01), and half (ftype=11).
@@ -642,11 +630,11 @@
     }
 
     if (is_half) {
-      // Narrow FP32 result -> FP16 with RNE (imm=0). VCVTPS2PH zeroes the upper
+      // Narrow FP32 result -> FP16 using MXCSR (imm=4). VCVTPS2PH zeroes the upper
       // 64 bits of the XMM dest; lanes 1-3 of the FP32 are zero so the FP16
       // lanes 1-3 are also zero. Storing all 128 bits gives the correct guest
       // register layout: result in low 16, rest zero.
-      as_.Vcvtps2ph(xmm_n, xmm_n, int8_t{0});
+      as_.Vcvtps2ph(xmm_n, xmm_n, int8_t{4});
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_n);
       return;
     }
@@ -961,4 +949,3 @@
     static const uint32_t* const kRsqrte = BuildUnsignedEstimateTable(true);
     return is_rsqrt ? kRsqrte : kRecpe;
   }
-

@@ -3473,12 +3473,12 @@ class Interpreter {
           float result = static_cast<float>(static_cast<double>(int_val) / scale);
           memcpy(&state_->cpu.v[args.rd], &result, 4);
         } else if (args.ftype == 0b11) {
-          // int / 2^fbits in the FP32 domain, then RNE narrow to fp16. The
+          // int / 2^fbits in the FP32 domain, then FPCR-directed narrow. The
           // 2^-fbits scale is an exact power-of-two float (biases the exponent
           // only). Was previously mis-handled as FP64 (silent 8-byte write).
           uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
           float sf; memcpy(&sf, &sb, 4);
-          uint16_t h = FpSingleToHalfRN(static_cast<float>(int_val) * sf);
+          uint16_t h = FpSingleToHalf(static_cast<float>(int_val) * sf);
           memcpy(&state_->cpu.v[args.rd], &h, 2);
         } else {
           double result = static_cast<double>(int_val) / scale;
@@ -3501,7 +3501,7 @@ class Interpreter {
         } else if (args.ftype == 0b11) {
           uint32_t sb = static_cast<uint32_t>(127u - args.fbits) << 23;  // 2^-fbits
           float sf; memcpy(&sf, &sb, 4);
-          uint16_t h = FpSingleToHalfRN(static_cast<float>(uint_val) * sf);
+          uint16_t h = FpSingleToHalf(static_cast<float>(uint_val) * sf);
           memcpy(&state_->cpu.v[args.rd], &h, 2);
         } else {
           double result = static_cast<double>(uint_val) / scale;
@@ -3768,7 +3768,7 @@ class Interpreter {
       } else if (args.ftype == 0b11) {
         // int -> FP32 (RNE), then narrow FP32 -> fp16 (RNE); matches the JIT's
         // CVTSI2SS + VCVTPS2PH and ARM's default rounding.
-        uint16_t h = FpSingleToHalfRN(static_cast<float>(ival));
+        uint16_t h = FpSingleToHalf(static_cast<float>(ival));
         memcpy(&state_->cpu.v[args.rd], &h, 2);
       } else { Undefined(); }
       return;
@@ -3787,7 +3787,7 @@ class Interpreter {
         double d = static_cast<double>(uval);
         memcpy(&state_->cpu.v[args.rd], &d, 8);
       } else if (args.ftype == 0b11) {
-        uint16_t h = FpSingleToHalfRN(static_cast<float>(uval));
+        uint16_t h = FpSingleToHalf(static_cast<float>(uval));
         memcpy(&state_->cpu.v[args.rd], &h, 2);
       } else { Undefined(); }
       return;
@@ -5433,16 +5433,14 @@ class Interpreter {
           memcpy(&state_->cpu.v[args.rd], &d, 8);
           return;
         }
-        case 0b000111: {  // FCVT Hd, Sn (single -> half) - approximate
-          // Store as half-precision using truncation to 16-bit float.
-          // For simplicity, store the lower 16 bits of the float representation.
+        case 0b000111: {  // FCVT Hd, Sn (single -> half)
           uint16_t half = FpSingleToHalf(src);
           state_->cpu.v[args.rd] = 0;
           memcpy(&state_->cpu.v[args.rd], &half, 2);
           return;
         }
         case 0b001000:  // FRINTN (round to nearest, ties to even)
-          result = std::nearbyint(src);
+          result = RoundNearestEven(src);
           break;
         case 0b001001:  // FRINTP (round toward +inf)
           result = std::ceil(src);
@@ -5456,11 +5454,11 @@ class Interpreter {
         case 0b001100:  // FRINTA (round to nearest, ties away from zero)
           result = std::round(src);
           break;
-        case 0b001110:  // FRINTX (round to nearest, exact, signal inexact)
+        case 0b001110:  // FRINTX (FPCR rounding, signal inexact)
           result = std::rint(src);
           break;
         case 0b001111:  // FRINTI (round using FPCR rounding mode)
-          result = std::rint(src);
+          result = std::nearbyint(src);
           break;
         // FRINTTS scalar (FP32).
         case 0b010000:  // FRINT32Z
@@ -5504,9 +5502,8 @@ class Interpreter {
           memcpy(&state_->cpu.v[args.rd], &f, 4);
           return;
         }
-        case 0b000111: {  // FCVT Hd, Dn (double -> half) - approximate
-          float f = static_cast<float>(src);
-          uint16_t half = FpSingleToHalf(f);
+        case 0b000111: {  // FCVT Hd, Dn (double -> half, without double rounding)
+          uint16_t half = FpDoubleToHalf(src);
           state_->cpu.v[args.rd] = 0;
           memcpy(&state_->cpu.v[args.rd], &half, 2);
           return;
@@ -5523,7 +5520,7 @@ class Interpreter {
           return;
         }
         case 0b001000:  // FRINTN
-          result = std::nearbyint(src);
+          result = RoundNearestEven(src);
           break;
         case 0b001001:  // FRINTP
           result = std::ceil(src);
@@ -5541,7 +5538,7 @@ class Interpreter {
           result = std::rint(src);
           break;
         case 0b001111:  // FRINTI
-          result = std::rint(src);
+          result = std::nearbyint(src);
           break;
         // FRINTTS scalar (FP64).
         case 0b010000:  // FRINT32Z
@@ -5599,7 +5596,7 @@ class Interpreter {
         }
         case 0b001000: {  // FRINTN
           float f = FpHalfToSingle(bits);
-          result_bits = FpSingleToHalf(std::nearbyint(f));
+          result_bits = FpSingleToHalf(RoundNearestEven(f));
           break;
         }
         case 0b001001: {  // FRINTP
@@ -5629,7 +5626,7 @@ class Interpreter {
         }
         case 0b001111: {  // FRINTI
           float f = FpHalfToSingle(bits);
-          result_bits = FpSingleToHalf(std::rint(f));
+          result_bits = FpSingleToHalf(std::nearbyint(f));
           break;
         }
         default:
@@ -7676,9 +7673,7 @@ class Interpreter {
       // Per-lane round-to-integral-FP-value with mode selected by opcode.
       // FRINTN ties-to-even, FRINTA ties-away, FRINTM toward -inf,
       // FRINTP toward +inf, FRINTZ toward zero, FRINTX/FRINTI use the
-      // current FPCR rounding mode (we treat both as nearbyint, which on
-      // x86_64 with default FE_TONEAREST is round-half-to-even — matching
-      // the ARM default).
+      // current FPCR rounding mode, reflected in the host MXCSR.
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
@@ -7690,7 +7685,7 @@ class Interpreter {
           if (x != x) return x;  // NaN propagates
           switch (args.opcode) {
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
-              return nearbyintf(x);    // ties-to-even (default FE_TONEAREST)
+              return RoundNearestEven(x);
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
               return roundf(x);        // ties-away-from-zero
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
@@ -7700,8 +7695,9 @@ class Interpreter {
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
               return truncf(x);
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
               return rintf(x);         // current FPCR rounding mode
+            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
+              return nearbyintf(x);   // same rounding, without inexact
             default:
               return 0.0f;
           }
@@ -7723,7 +7719,7 @@ class Interpreter {
           if (x != x) return x;
           switch (args.opcode) {
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
-              return nearbyint(x);
+              return RoundNearestEven(x);
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintaV:
               return round(x);
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV:
@@ -7733,8 +7729,9 @@ class Interpreter {
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV:
               return trunc(x);
             case Decoder::AdvSimdTwoRegMiscOpcode::kFrintxV:
-            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
               return rint(x);
+            case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV:
+              return nearbyint(x);
             default:
               return 0.0;
           }
@@ -8132,17 +8129,15 @@ class Interpreter {
             memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 4, &f, 4);
           }
         } else if (args.size == 0b00) {
-          // FP32 -> FP16 narrow (4 lanes), round-to-nearest-even (the _Float16
-          // conversion matches the JIT's VCVTPS2PH imm8=0). FCVTN2 (Q=1) writes
+          // FP32 -> FP16 narrow (4 lanes), using FPCR.RMode. A C++ _Float16
+          // cast can hard-code nearest-even. FCVTN2 (Q=1) writes
           // the high 64 bits and preserves the low half.
           result = args.q ? state_->cpu.v[args.rd] : static_cast<__uint128_t>(0);
           uint8_t dst_off = args.q ? 8 : 0;
           for (uint8_t i = 0; i < 4; i++) {
             float f;
             memcpy(&f, reinterpret_cast<const uint8_t*>(&src) + i * 4, 4);
-            _Float16 hf = static_cast<_Float16>(f);
-            uint16_t h;
-            memcpy(&h, &hf, 2);
+            uint16_t h = FpSingleToHalf(f);
             memcpy(reinterpret_cast<uint8_t*>(&result) + dst_off + i * 2, &h, 2);
           }
         } else {
@@ -10162,76 +10157,64 @@ class Interpreter {
   // SIMD helpers.
   //
 
-  // Half-precision float conversion helpers (IEEE 754 binary16).
-  static uint16_t FpSingleToHalf(float f) {
-    uint32_t fbits;
-    memcpy(&fbits, &f, 4);
-    uint16_t sign = (fbits >> 16) & 0x8000;
-    int32_t exp = ((fbits >> 23) & 0xFF) - 127;
-    uint32_t frac = fbits & 0x7FFFFF;
-
-    if (exp == 128) {
-      // Inf or NaN.
-      return sign | 0x7C00 | (frac ? (frac >> 13) | 1 : 0);
+  // FRINTN has a fixed rounding mode, independent of FPCR/MXCSR. All finite
+  // operations here are exact: below 2^digits the integral part and increment
+  // are representable, and subtraction from floor(|x|) is exact. Preserve -0.
+  template <typename T>
+  static T RoundNearestEven(T x) {
+    T magnitude = std::fabs(x);
+    if (!(magnitude < std::ldexp(T{1}, std::numeric_limits<T>::digits))) {
+      return x;  // Already integral, infinity or NaN.
     }
-    if (exp > 15) {
-      // Overflow -> infinity.
-      return sign | 0x7C00;
+    T integral = std::floor(magnitude);
+    T fraction = magnitude - integral;
+    if (fraction > T{0.5} ||
+        (fraction == T{0.5} && (static_cast<uint64_t>(integral) & 1))) {
+      integral += T{1};
     }
-    if (exp < -24) {
-      // Underflow -> zero.
-      return sign;
-    }
-    if (exp < -14) {
-      // Denormalized half-precision.
-      frac = (frac | 0x800000) >> (-exp - 14 + 13);
-      return sign | static_cast<uint16_t>(frac);
-    }
-    return sign | static_cast<uint16_t>((exp + 15) << 10) | static_cast<uint16_t>(frac >> 13);
+    return std::copysign(integral, x);
   }
 
-  // FP32 -> FP16 round-to-nearest-even. Distinct from FpSingleToHalf above,
-  // which truncates (round-toward-zero). This matches x86 VCVTPS2PH imm=0 and
-  // ARM's default FPCR rounding, so int->fp16 conversions (SCVTF/UCVTF, ftype=11)
-  // agree with the JIT lowering. Verified bit-identical to hardware F16C over the
-  // entire 2^32 FP32 space. The rounding carry is allowed to propagate from the
-  // mantissa into the exponent naturally (an overflow to exponent 0x1F yields the
-  // +/-Inf pattern), which is why no explicit post-round overflow fix is needed.
-  static uint16_t FpSingleToHalfRN(float f) {
-    uint32_t x;
-    memcpy(&x, &f, 4);
-    uint32_t sign = (x >> 16) & 0x8000u;
-    uint32_t e = (x >> 23) & 0xFF;
-    uint32_t m = x & 0x7FFFFFu;
-    if (e == 255) {  // Inf / NaN
-      return static_cast<uint16_t>(m ? (sign | 0x7E00u | (m >> 13)) : (sign | 0x7C00u));
+  // IEEE binary64 -> binary16, rounded once using FPCR.RMode. Integer bit
+  // arithmetic avoids an intermediate FP32 tie and the host rounding mode.
+  // A promoted FP32 is exact, so this also serves all FP32 -> FP16 callers.
+  uint16_t FpDoubleToHalf(double value) {
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    const uint16_t sign = (bits >> 48) & 0x8000;
+    const uint32_t exponent = (bits >> 52) & 0x7ff;
+    const uint64_t fraction = bits & ((uint64_t{1} << 52) - 1);
+    if (exponent == 0x7ff) {
+      return sign | 0x7c00 | (fraction ? 0x200 | (fraction >> 42) : 0);
     }
-    int32_t big_e = static_cast<int32_t>(e) - 127 + 15;  // rebiased fp16 exponent
-    if (big_e >= 0x1F) {
-      return static_cast<uint16_t>(sign | 0x7C00u);  // overflow -> Inf
+    if (exponent == 0 && fraction == 0) return sign;
+
+    const uint32_t mode = (state_->cpu.cached_fpcr >> 22) & 3;
+    const bool away = (mode == 1 && !sign) || (mode == 2 && sign);
+    const auto overflow = [&]() -> uint16_t {
+      return sign | ((mode == 0 || away) ? 0x7c00 : 0x7bff);
+    };
+    const int exp = exponent ? static_cast<int>(exponent) - 1023 : -1022;
+    if (exp > 15) return overflow();
+    const uint64_t significand = fraction | (exponent ? uint64_t{1} << 52 : 0);
+    const int shift = exp < -14 ? 28 - exp : 42;
+    uint64_t retained = shift < 64 ? significand >> shift : 0;
+    const uint64_t remainder = shift < 64
+        ? significand & ((uint64_t{1} << shift) - 1) : significand;
+    bool increment = away && remainder != 0;
+    if (mode == 0 && shift < 64) {
+      const uint64_t midpoint = uint64_t{1} << (shift - 1);
+      increment = remainder > midpoint || (remainder == midpoint && (retained & 1));
     }
-    if (big_e <= 0) {  // subnormal fp16 or zero
-      if (big_e < -10) {
-        return static_cast<uint16_t>(sign);  // too small -> +/-0
-      }
-      m |= 0x800000u;
-      int shift = 14 - big_e;
-      uint32_t half = 1u << (shift - 1);
-      uint32_t frac = m >> shift;
-      uint32_t rem = m & ((1u << shift) - 1);
-      if (rem > half || (rem == half && (frac & 1))) {
-        frac++;  // carry into the exponent bit -> smallest normal, which is correct
-      }
-      return static_cast<uint16_t>(sign | frac);
-    }
-    uint32_t half = 1u << 12;
-    uint32_t frac = m >> 13;
-    uint32_t rem = m & 0x1FFFu;
-    uint16_t out = static_cast<uint16_t>((static_cast<uint32_t>(big_e) << 10) | frac);
-    if (rem > half || (rem == half && (frac & 1))) {
-      out++;  // carry propagates into the exponent (0x1F,0 == Inf) automatically
-    }
-    return static_cast<uint16_t>(sign | out);
+    retained += increment;
+    // Include the retained implicit bit; carries naturally cross exponent
+    // and subnormal boundaries. A rounded overflow is handled by the mode.
+    uint32_t result = exp < -14 ? retained : ((exp + 14) << 10) + retained;
+    return result >= 0x7c00 ? overflow() : sign | result;
+  }
+
+  uint16_t FpSingleToHalf(float value) {
+    return FpDoubleToHalf(static_cast<double>(value));
   }
 
   // FMULX scalar semantics, parameterized by FP type.  Same as a * b except

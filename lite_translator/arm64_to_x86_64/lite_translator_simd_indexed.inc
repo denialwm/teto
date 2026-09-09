@@ -1067,7 +1067,7 @@
           as_.Movq(xn_f32, {.base = Assembler::rbp, .disp = vn_off});
           as_.Vcvtph2ps(xn_f32, xn_f32);
           as_.Mulps(xn_f32, xm_f32);
-          as_.Vcvtps2ph(xres, xn_f32, int8_t{0});
+          as_.Vcvtps2ph(xres, xn_f32, int8_t{4});
           // Vcvtps2ph auto-zeroes upper 64 bits.
           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xres);
         } else {
@@ -1077,12 +1077,12 @@
           as_.Movq(xn_f32, {.base = Assembler::rbp, .disp = vn_off});
           as_.Vcvtph2ps(xn_f32, xn_f32);
           as_.Mulps(xn_f32, xm_f32);
-          as_.Vcvtps2ph(xlo, xn_f32, int8_t{0});
+          as_.Vcvtps2ph(xlo, xn_f32, int8_t{4});
           as_.Movdqu(xn_hi, {.base = Assembler::rbp, .disp = vn_off});
           as_.Psrldq(xn_hi, int8_t{8});
           as_.Vcvtph2ps(xn_f32, xn_hi);
           as_.Mulps(xn_f32, xm_f32);
-          as_.Vcvtps2ph(xres, xn_f32, int8_t{0});
+          as_.Vcvtps2ph(xres, xn_f32, int8_t{4});
           as_.Pslldq(xres, int8_t{8});
           as_.Por(xlo, xres);
           as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
@@ -1138,7 +1138,7 @@
         as_.Movq(xd_f32, {.base = Assembler::rbp, .disp = vd_off});
         as_.Vcvtph2ps(xd_f32, xd_f32);
         emit_quad();
-        as_.Vcvtps2ph(xres, xres, int8_t{0});
+        as_.Vcvtps2ph(xres, xres, int8_t{4});
         as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xres);
       } else {
         // .8H — low quad + high quad, recombine via Pslldq + Por.
@@ -1147,7 +1147,7 @@
         as_.Movq(xd_f32, {.base = Assembler::rbp, .disp = vd_off});
         as_.Vcvtph2ps(xd_f32, xd_f32);
         emit_quad();
-        as_.Vcvtps2ph(xlo, xres, int8_t{0});
+        as_.Vcvtps2ph(xlo, xres, int8_t{4});
 
         as_.Movdqu(xn_f32, {.base = Assembler::rbp, .disp = vn_off});
         as_.Psrldq(xn_f32, int8_t{8});
@@ -1156,7 +1156,7 @@
         as_.Psrldq(xd_f32, int8_t{8});
         as_.Vcvtph2ps(xd_f32, xd_f32);
         emit_quad();
-        as_.Vcvtps2ph(xres, xres, int8_t{0});
+        as_.Vcvtps2ph(xres, xres, int8_t{4});
 
         as_.Pslldq(xres, int8_t{8});
         as_.Por(xlo, xres);
@@ -1548,7 +1548,7 @@
       // FMULX's PSLLD/Pcmpeqd-with-itself/Pand all leave dword lanes 1..3
       // at zero, and Mulss/Vcvtpd2ps only write lane 0).  Word lanes 1..7
       // of the narrowed xmm_result are therefore 0.
-      as_.Vcvtps2ph(xmm_result, xmm_result, int8_t{0});
+      as_.Vcvtps2ph(xmm_result, xmm_result, int8_t{4});
       as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xmm_result);
       return;
     }

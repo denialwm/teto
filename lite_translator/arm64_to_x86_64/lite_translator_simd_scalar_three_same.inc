@@ -1837,7 +1837,7 @@
       // word lanes 4..7 are 0 (auto-zero).  Full 128-bit Movdqu then writes
       // Vd[15:0] = FP16 result with Vd[127:16] = 0.
       if (args.is_fp16) {
-        as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{0});
+        as_.Vcvtps2ph(xmm_a, xmm_a, int8_t{4});
         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_a);
       } else {
         // Zero Vd above the lane, then write the scalar result at lane 0.
@@ -2072,7 +2072,7 @@
       // word lanes 1..3 are 0x0000.  Full 128-bit Movdqu writes Vd[15:0] =
       // FP16 result with Vd[127:16] = 0.
       if (args.is_fp16) {
-        as_.Vcvtps2ph(xmm_m, xmm_m, int8_t{0});
+        as_.Vcvtps2ph(xmm_m, xmm_m, int8_t{4});
         as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_m);
       } else {
         // Zero Vd above the result lane, then write the scalar lane 0.
@@ -2175,7 +2175,7 @@
     // result, not an FP-width mask), which auto-zeroes upper 64 bits of dst
     // xmm; full Movdqu then writes Vd[15:0]=FP16 result, Vd[127:16]=0.
     if (args.is_fp16) {
-      as_.Vcvtps2ph(xmm_input_unord, xmm_input_unord, int8_t{0});
+      as_.Vcvtps2ph(xmm_input_unord, xmm_input_unord, int8_t{4});
       as_.Movdqu({.base = Assembler::rbp, .disp = dst_off}, xmm_input_unord);
     } else {
       as_.Pxor(xmm_two, xmm_two);

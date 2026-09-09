@@ -375,10 +375,10 @@
         if (args.size == 0b01) {
           as_.Cvtpd2ps(xn, xn);  // 2 doubles -> 2 floats in low 64, upper zeroed
         } else if (args.size == 0b00) {
-          // FP32 -> FP16 narrow (4 lanes) via F16C, round-to-nearest-even
-          // (imm8=0). Result in low 64, upper zeroed.
+          // FP32 -> FP16 narrow (4 lanes), using guest FPCR rounding through
+          // MXCSR (imm8=4). Result in low 64, upper zeroed.
           if (!host_platform::kHasF16C) { success_ = false; return; }
-          as_.Vcvtps2ph(xn, xn, int8_t{0});
+          as_.Vcvtps2ph(xn, xn, int8_t{4});
         } else {
           success_ = false;
           return;
@@ -1426,7 +1426,7 @@
       //   FRINTM  -> ROUNDPS/PD imm=1 (toward -inf, floor).
       //   FRINTP  -> ROUNDPS/PD imm=2 (toward +inf, ceil).
       //   FRINTZ  -> ROUNDPS/PD imm=3 (toward zero, trunc).
-      //   FRINTX/FRINTI -> ROUNDPS/PD imm=4 (use MXCSR; default RNE matches ARM).
+      //   FRINTX/FRINTI -> imm=4/12 (MXCSR, suppressing inexact for FRINTI).
       // SSE4.1 ROUNDPS/PD natively accepts the imm; one instruction per vector.
       // The FP16 form (args.is_fp16) bails to the interpreter.
       case Decoder::AdvSimdTwoRegMiscOpcode::kFrintnV:
@@ -1441,9 +1441,8 @@
           case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV: round_imm = 0x01; break;
           case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV: round_imm = 0x02; break;
           case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV: round_imm = 0x03; break;
-          // FRINTX / FRINTI follow the current FPCR rounding mode; we treat
-          // MXCSR (default RNE) as the canonical mode.  imm=0x04 sets the
-          // ROUND* "use MXCSR" bit.
+          case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: round_imm = 0x0c; break;
+          // FRINTX follows guest FPCR via MXCSR and may raise inexact.
           default: round_imm = 0x04; break;
         }
         if (args.is_fp16) {
@@ -1458,7 +1457,7 @@
             as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
             as_.Vcvtph2ps(xlo, xlo);
             as_.Roundps(xlo, xlo, round_imm);
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
             // Vcvtps2ph already zeroes the upper 64 bits of xlo.
             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
           } else {
@@ -1471,8 +1470,8 @@
             as_.Vcvtph2ps(xhi, xhi);
             as_.Roundps(xlo, xlo, round_imm);
             as_.Roundps(xhi, xhi, round_imm);
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
+            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
+            as_.Vcvtps2ph(xhi, xhi, int8_t{4});
             as_.Pslldq(xhi, int8_t{8});
             as_.Por(xlo, xhi);
             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
@@ -1543,7 +1542,7 @@
             as_.Por(tmp, half);     // tmp = copysign(0.5, xlo)
             as_.Addps(xlo, tmp);
             as_.Roundps(xlo, xlo, int8_t{0x03});
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
             // Vcvtps2ph zeroes the upper 64 bits of xlo.
             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
           } else {
@@ -1561,14 +1560,14 @@
             as_.Por(tmp, half);
             as_.Addps(xlo, tmp);
             as_.Roundps(xlo, xlo, int8_t{0x03});
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
             // FRINTA dance on high half; narrow.
             as_.Movdqa(tmp, xhi);
             as_.Pand(tmp, smask);
             as_.Por(tmp, half);
             as_.Addps(xhi, tmp);
             as_.Roundps(xhi, xhi, int8_t{0x03});
-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
+            as_.Vcvtps2ph(xhi, xhi, int8_t{4});
             // Recombine: xhi << 8 bytes; xlo |= xhi.
             as_.Pslldq(xhi, int8_t{8});
             as_.Por(xlo, xhi);
@@ -1681,7 +1680,7 @@
       //   semantics (SQRTPS/PD propagate NaN, produce -0 for -0 input
       //   and qNaN for negative finite input).
       //   FP16: F16C round-trip (Vcvtph2ps widen -> SQRTPS -> Vcvtps2ph
-      //   narrow imm=0). Per the standing rule, F16C round-trip is
+      //   narrow imm=4, honoring FPCR). Per the standing rule, F16C round-trip is
       //   exact for FP16 unary FSQRT. The .8H form splits the upper 4
       //   half-lanes into a second F16C round-trip (no AVX YMM path).
       // FCVTZS V (vector FP→signed int, truncating).  Handles .2S / .4S
@@ -2510,7 +2509,7 @@
             as_.Movq(xlo, {.base = Assembler::rbp, .disp = vn_off});
             as_.Vcvtph2ps(xlo, xlo);
             as_.Sqrtps(xlo, xlo);
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
+            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
             // Vcvtps2ph already zeroes the upper 64 bits of xlo.
             as_.Movdqu({.base = Assembler::rbp, .disp = vd_off}, xlo);
           } else {
@@ -2528,8 +2527,8 @@
             as_.Sqrtps(xlo, xlo);
             as_.Sqrtps(xhi, xhi);
             // Narrow each back to 4 FP16 in the low 64 bits.
-            as_.Vcvtps2ph(xlo, xlo, int8_t{0});
-            as_.Vcvtps2ph(xhi, xhi, int8_t{0});
+            as_.Vcvtps2ph(xlo, xlo, int8_t{4});
+            as_.Vcvtps2ph(xhi, xhi, int8_t{4});
             // Shift high result into the upper 64 bits and OR with low.
             as_.Pslldq(xhi, int8_t{8});
             as_.Por(xlo, xhi);
@@ -3096,7 +3095,7 @@
           // lanes into the low 64 bits, so the scalar result is at byte 0;
           // shifting left then right by 14 bytes keeps those two bytes and
           // zeroes the upper 112 bits of Hd.
-          as_.Vcvtps2ph(xn, xn, int8_t{0});
+          as_.Vcvtps2ph(xn, xn, int8_t{4});
           as_.Pslldq(xn, int8_t{14});
           as_.Psrldq(xn, int8_t{14});
         } else {
@@ -3113,4 +3112,3 @@
         return;
     }
   }
-

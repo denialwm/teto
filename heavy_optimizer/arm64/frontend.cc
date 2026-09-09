@@ -4264,8 +4264,8 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
       case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP
       case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM
       case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ
-      case 0b001110: round_imm = int8_t{0x00}; break;  // FRINTX
-      case 0b001111: round_imm = int8_t{0x08}; break;  // FRINTI
+      case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX
+      case 0b001111: round_imm = int8_t{0x0c}; break;  // FRINTI
       default:
         UndefinedReturningVoid();
         return;
@@ -4303,28 +4303,17 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
     return;
   }
 
-  // FCVT Hd, Sn / FCVT Hd, Dn (opcode 0b000111): narrow to half. Needs F16C. For
-  // a double source, narrow double->single first (into a zeroed reg so lanes 1..3
-  // stay +0.0), then VCVTPS2PH single->half. Mirrors lite_translator_fp_dataproc.
+  // FCVT Hd, Sn (opcode 0b000111): narrow to half with FPCR rounding. F16C
+  // cannot directly narrow FP64; use the interpreter for FCVT Hd,Dn to avoid
+  // double rounding through FP32, as in the lite tier.
   if (args.opcode == 0b000111) {
-    if (!host_platform::kHasF16C) {
+    if (is_double || !host_platform::kHasF16C) {
       UndefinedReturningVoid();
       return;
     }
     FpRegister src = GetVRegScalar(args.rn, is_double);
     FpRegister s32 = AllocZeroedSimdReg();  // lanes 1..3 = +0.0
-    if (is_double) {
-      // Narrow double->single into a fresh reg, then MOVSS lane 0 into the
-      // zeroed s32. Funneling the double path through the same MOVSS-into-zeroed
-      // step as the single path keeps the narrow's input identical for both (a
-      // Cvtsd2ss result read directly by the in-place VCVTPS2PH does not
-      // materialize under the local optimizer).
-      FpRegister single = AllocZeroedSimdReg();
-      builder_.Gen<x86_64::Cvtsd2ssXRegXReg>(single.machine_reg(), src.machine_reg());
-      builder_.Gen<x86_64::MovssXRegXReg>(s32.machine_reg(), single.machine_reg());
-    } else {
-      builder_.Gen<x86_64::MovssXRegXReg>(s32.machine_reg(), src.machine_reg());  // lane 0 only
-    }
+    builder_.Gen<x86_64::MovssXRegXReg>(s32.machine_reg(), src.machine_reg());  // lane 0 only
     EmitNarrowF32ToHalfAndStore(args.rd, s32);
     return;
   }
@@ -4426,7 +4415,7 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
   // away, 0b001100) has no native ROUND* imm; it is handled just below via the
   // copysign(0.5)+truncate sequence with a magnitude gate. Mirrors
   // lite_translator.h::FpDataProc1's FP32/FP64 FRINT switch (FRINTN->0x00,
-  // FRINTP->0x02, FRINTM->0x01, FRINTZ->0x03, FRINTX->0x00, FRINTI->0x08).
+  // FRINTP->0x02, FRINTM->0x01, FRINTZ->0x03, FRINTX->0x04, FRINTI->0x0c).
   {
     int8_t round_imm = 0;
     bool is_frint = true;
@@ -4435,8 +4424,8 @@ void HeavyOptimizerFrontend::FpDataProc1(const Decoder::FpDataProc1Args& args) {
       case 0b001001: round_imm = int8_t{0x02}; break;  // FRINTP (toward +inf)
       case 0b001010: round_imm = int8_t{0x01}; break;  // FRINTM (toward -inf)
       case 0b001011: round_imm = int8_t{0x03}; break;  // FRINTZ (toward zero)
-      case 0b001110: round_imm = int8_t{0x00}; break;  // FRINTX (FPCR; RNE)
-      case 0b001111: round_imm = int8_t{0x08}; break;  // FRINTI (SAE+RNE)
+      case 0b001110: round_imm = int8_t{0x04}; break;  // FRINTX (FPCR)
+      case 0b001111: round_imm = int8_t{0x0c}; break;  // FRINTI (FPCR, no inexact)
       default: is_frint = false; break;
     }
     if (is_frint) {
@@ -10985,7 +10974,7 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
     // (lite_translator.h::AdvSimdTwoRegMisc kFrintnV.. path):
     //   FRINTN -> imm=0x00 (nearest-even), FRINTM -> 0x01 (toward -inf),
     //   FRINTP -> 0x02 (toward +inf), FRINTZ -> 0x03 (toward zero),
-    //   FRINTX/FRINTI -> 0x04 (use MXCSR; default RNE matches ARM's FPCR).
+    //   FRINTX/FRINTI -> 0x04/0x0c (MXCSR, no inexact for FRINTI).
     // FP64 .2D needs ROUNDPD (not allowlisted in the heavy backend) and FP16
     // needs the F16C round-trip, so both bail to lite→interp, mirroring the
     // lite FP32-only fast path used by the sibling FCVT* V converts.
@@ -11001,8 +10990,8 @@ void HeavyOptimizerFrontend::AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscA
         case Decoder::AdvSimdTwoRegMiscOpcode::kFrintmV: round_imm = int8_t{0x01}; break;
         case Decoder::AdvSimdTwoRegMiscOpcode::kFrintpV: round_imm = int8_t{0x02}; break;
         case Decoder::AdvSimdTwoRegMiscOpcode::kFrintzV: round_imm = int8_t{0x03}; break;
-        // FRINTX / FRINTI follow the current FPCR rounding mode; treat MXCSR
-        // (default RNE) as the canonical mode via the ROUND* "use MXCSR" bit.
+        case Decoder::AdvSimdTwoRegMiscOpcode::kFrintiV: round_imm = int8_t{0x0c}; break;
+        // FRINTX follows guest FPCR via MXCSR and may raise inexact.
         default: round_imm = int8_t{0x04}; break;
       }
       if (args.is_fp16) {

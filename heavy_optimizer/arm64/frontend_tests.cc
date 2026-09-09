@@ -30,6 +30,7 @@
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_exec_region.h"
 #include "berberis/test_utils/testing_run_generated_code.h"
+#include "berberis/test_utils/arm64_fp_rounding.h"
 
 namespace berberis {
 
@@ -575,8 +576,42 @@ bool RunOneInstruction(ThreadState* state, GuestAddr stop_pc) {
 
 class Arm64HeavyOptimizerFrontendTest : public ::testing::Test {
  protected:
+  bool RunRoundingInstruction(uint32_t insn, bool fallback) {
+    // Existing heavy coverage excludes FCVTN to half and vector FP64 FRINT.
+    // Require their explicit decline, then validate the interpreter fallback;
+    // the lite fixture independently requires JIT coverage for these forms.
+    fallback |= (insn & ~(1u << 30)) == 0x0e216820 || insn == 0x4e618820 ||
+                insn == 0x6e619820 || insn == 0x6ee19820;
+    state_.cpu.insn_addr = ToGuestAddr(&insn);
+    bool translated = RunOneInstruction(&state_, ToGuestAddr(&insn) + sizeof(insn));
+    if (!fallback) return translated;
+    EXPECT_FALSE(translated) << "Expected interpreter fallback for " << std::hex << insn;
+    if (translated) return false;
+    state_.cpu.insn_addr = ToGuestAddr(&insn);
+    InterpretInsn(&state_);
+    return true;
+  }
   ThreadState state_{};
 };
+
+TEST_F(Arm64HeavyOptimizerFrontendTest, FpRoundingRegressionHalfConversionsHeavy) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
+  fp_rounding_test::HalfConversions(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback);
+  });
+}
+TEST_F(Arm64HeavyOptimizerFrontendTest, FpRoundingRegressionFrintHeavy) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
+  fp_rounding_test::Frint(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback);
+  });
+}
+TEST_F(Arm64HeavyOptimizerFrontendTest, FpRoundingRegressionHalfArithmeticHeavy) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
+  fp_rounding_test::HalfArithmetic(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback);
+  });
+}
 
 TEST_F(Arm64HeavyOptimizerFrontendTest, MovzX0Basic) {
   static const uint32_t code[] = {MovzX(0, 0x1234)};
@@ -8058,7 +8093,9 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, FcvtDtoH) {
   SetVf64(&state_, 1, 2.0);
   bool ok = false;
   RunRegion(&state_, code, ToGuestAddr(code) + sizeof(code), &ok);
-  ASSERT_TRUE(ok);
+  ASSERT_FALSE(ok);  // F16C's FP32 intermediate could double-round.
+  state_.cpu.insn_addr = ToGuestAddr(code);
+  InterpretInsn(&state_);
   EXPECT_HALF_CLEAN(state_, 0, 0x4000);  // 2.0h
 }
 // Narrow with RNE rounding: 1.5f is exactly representable in FP16 (0x3E00).

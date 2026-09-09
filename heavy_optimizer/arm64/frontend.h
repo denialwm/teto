@@ -764,12 +764,12 @@ class HeavyOptimizerFrontend {
   }
 
   // Narrow the FP32 in lane 0 of `val` (lanes 1..3 must be +0.0) to FP16 and
-  // commit to V[reg] scalar with upper bytes zeroed. VCVTPS2PH RNE (imm=0) is the
-  // single rounding; +0.0 upper lanes narrow to 0x0000 so bits[31:16] of lane 0
+  // commit to V[reg] scalar with upper bytes zeroed. VCVTPS2PH uses MXCSR.RC
+  // (guest FPCR.RMode); +0.0 upper lanes narrow to 0x0000 so bits[31:16] of lane 0
   // are zero when SetVRegScalar copies it. Caller must have checked F16C.
   void EmitNarrowF32ToHalfAndStore(uint8_t reg, FpRegister val) {
     builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(val.machine_reg(), val.machine_reg(),
-                                               int8_t{0});
+                                               int8_t{4});
     SetVRegScalar(reg, val, /*is_double=*/false);
   }
 
@@ -795,15 +795,15 @@ class HeavyOptimizerFrontend {
   }
 
   // Narrow FP32 arithmetic results back to FP16 and commit to V[rd]. `lo` holds the 4
-  // result FP32 for lanes 0..3; for q, `hi` holds lanes 4..7. VCVTPS2PH RNE (imm=0) is
-  // the single rounding (exact for one FP16 op — FP32 mantissa strictly contains FP16's);
+  // result FP32 for lanes 0..3; for q, `hi` holds lanes 4..7. VCVTPS2PH uses
+  // MXCSR.RC (guest FPCR.RMode) for the final narrowing;
   // it packs 4 halves into the low 64 of its dst and zeroes the upper 64. For .8H the
   // high group is shifted into the upper 64 (PSLLDQ 8) and OR'd in. SetVRegFull zeroes
   // Vd[127:64] for q=0. Caller must have checked host_platform::kHasF16C.
   void EmitNarrowHalfVecAndStore(uint8_t rd, FpRegister lo, FpRegister hi, bool q) {
-    builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(lo.machine_reg(), lo.machine_reg(), int8_t{0});
+    builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(lo.machine_reg(), lo.machine_reg(), int8_t{4});
     if (q) {
-      builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(hi.machine_reg(), hi.machine_reg(), int8_t{0});
+      builder_.Gen<x86_64::Vcvtps2phXRegXRegImm>(hi.machine_reg(), hi.machine_reg(), int8_t{4});
       builder_.Gen<x86_64::PslldqXRegImm>(hi.machine_reg(), int8_t{8});
       builder_.Gen<x86_64::PorXRegXReg>(lo.machine_reg(), hi.machine_reg());
     }

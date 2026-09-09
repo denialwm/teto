@@ -37,6 +37,7 @@
 #include "berberis/runtime_primitives/platform.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/testing_run_generated_code.h"
+#include "berberis/test_utils/arm64_fp_rounding.h"
 
 namespace berberis {
 
@@ -435,9 +436,77 @@ class Arm64LiteTranslateRegionTest : public ::testing::Test {
     InterpretInsn(&state_);
   }
 
+  bool RunRoundingInstruction(uint32_t insn, bool fallback, bool jit) {
+    if (jit) {
+      uint32_t code[] = {insn};
+      bool translated = Run(code, ToGuestAddr(code) + sizeof(code));
+      if (!fallback) return translated;
+      EXPECT_FALSE(translated) << "FP64 -> FP16 must avoid the FP32 intermediate";
+      if (translated) return false;
+    }
+    Interpret(insn);
+    return true;
+  }
+
  protected:
   ThreadState state_{};
 };
+
+TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfConversionsInterpreter) {
+  fp_rounding_test::HalfConversions(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback, false);
+  });
+}
+TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfIntegerConversionsInterpreter) {
+  fp_rounding_test::ScopedFpcr fpcr(state_);
+  // SCVTF/UCVTF H0,W1, with and without one fractional bit. Both tiers
+  // already decline these forms, so test their interpreter destination.
+  for (unsigned mode = 0; mode < 4; ++mode) {
+    for (bool negative : {false, true}) {
+      for (bool scaled : {false, true}) {
+        for (bool is_unsigned : {false, true}) {
+          if (negative && is_unsigned) continue;
+          fpcr.Set(mode);
+          int value = scaled ? 4098 : 2049;
+          state_.cpu.x[1] = negative ? -value : value;
+          Interpret((scaled ? 0x1ec2fc20 : 0x1ee20020) | (is_unsigned ? 1u << 16 : 0));
+          // Midpoint 2049: even/down/zero -> 2048; up -> 2050 (sign-adjusted).
+          bool away = (mode == 1 && !negative) || (mode == 2 && negative);
+          fp_rounding_test::ExpectLanes(state_, static_cast<uint16_t>(
+              (away ? 0x6801 : 0x6800) | (negative ? 0x8000 : 0)), 1);
+        }
+      }
+    }
+  }
+}
+TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfConversionsLite) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
+  fp_rounding_test::HalfConversions(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback, true);
+  });
+}
+TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionFrintInterpreter) {
+  fp_rounding_test::Frint(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback, false);
+  });
+}
+TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionFrintLite) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
+  fp_rounding_test::Frint(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback, true);
+  });
+}
+TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfArithmeticInterpreter) {
+  fp_rounding_test::HalfArithmetic(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback, false);
+  });
+}
+TEST_F(Arm64LiteTranslateRegionTest, FpRoundingRegressionHalfArithmeticLite) {
+  if (!host_platform::kHasF16C) GTEST_SKIP() << "F16C required";
+  fp_rounding_test::HalfArithmetic(state_, [&](uint32_t insn, bool fallback) {
+    return RunRoundingInstruction(insn, fallback, true);
+  });
+}
 
 // Interpreter-vs-EXPECTED for the NEON structured load/store family (LD1-4 /
 // ST1-4, multi-register interleaved and single-lane + replicate). Skia's glyph
