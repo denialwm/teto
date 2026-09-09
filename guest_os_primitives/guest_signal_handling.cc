@@ -384,15 +384,14 @@ void GuestThread::SetSignalFromHost(const siginfo_t& host_info) {
   *guest_info = host_info;
   switch (host_info.si_signo) {
     case SIGILL:
-    // region digitalis - BRK raises a synchronous SIGTRAP; like SIGILL/SIGFPE
-    // its faulting address is the current guest instruction (the BRK), which a
-    // guest breakpoint/sanitizer handler reads to recover the BRK immediate.
-    case SIGTRAP:
-    // endregion
     case SIGFPE: {
       guest_info->si_addr = ToHostAddr<void>(GetInsnAddr(GetCPUState(*state_)));
       break;
     }
+    case SIGTRAP:
+      // BreakpointInsn already supplies the guest address. Preserve the union:
+      // user-sent traps carry si_pid/si_uid/si_value, and ptrace may change it.
+      break;
     case SIGSYS: {
       guest_info->si_syscall = ToGuestSyscallNumber(host_info.si_syscall);
       break;

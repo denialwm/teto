@@ -14,16 +14,20 @@
  * limitations under the License.
  */
 
+#include <signal.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
 
 #include <cstddef>
 #include <tuple>
 
+#include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/kernel_api/fcntl_emulation.h"
 #include "berberis/kernel_api/sys_ptrace_emulation.h"
 
 #include "arm64/guest_types.h"
+#include "arm64/ptrace_regset.h"
 
 namespace berberis {
 
@@ -31,7 +35,32 @@ std::tuple<bool, int> GuestFcntlArch(int, int, long) {
   return {false, -1};
 }
 
-std::tuple<bool, int> PtraceForGuestArch(int, pid_t, void*, void*) {
+std::tuple<bool, int> PtraceForGuestArch(int request, pid_t pid, void* addr, void* data) {
+  // ARM64 and x86_64 share the Linux LP64 siginfo/event-message layout.
+  // Forward the actual query, including kernel pointer/permission checks.
+  // Emulated BRK supplies guest fault metadata before the ptrace stop, so
+  // GETSIGINFO must not turn it back into a host software-signal description.
+  // Register-set requests remain separate: host registers are NOT guest GPRs.
+  static_assert(sizeof(long) == 8);
+  static_assert(sizeof(siginfo_t) == 128);
+  switch (request) {
+    case PTRACE_GETREGSET:
+    case PTRACE_SETREGSET: {
+      int result = PtraceRegsetForGuestArm64(request, pid, addr, data);
+      int saved_errno = errno;
+      TRACE("ARM64 ptrace regset result: request=0x%x tid=%d note=%p result=%d errno=%d",
+            request, pid, addr, result, result < 0 ? saved_errno : 0);
+      errno = saved_errno;
+      return {true, result};
+    }
+    case PTRACE_GETSIGINFO:
+    case PTRACE_GETEVENTMSG:
+#if defined(__GLIBC__)
+      return {true, ptrace(static_cast<enum __ptrace_request>(request), pid, addr, data)};
+#else
+      return {true, ptrace(request, pid, addr, data)};
+#endif
+  }
   return {false, -1};
 }
 

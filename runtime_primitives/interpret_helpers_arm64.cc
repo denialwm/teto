@@ -47,24 +47,23 @@ void UndefinedInsn(GuestAddr pc) {
 }
 
 void BreakpointInsn(GuestAddr pc) {
-  // BRK #imm delivers a synchronous SIGTRAP. Mirror UndefinedInsn's self-tgkill,
-  // but with SIGTRAP: the Berberis host signal handler catches it and routes it
-  // to the guest's SIGTRAP action with the guest PC at the BRK instruction, so a
-  // guest debugger or sanitizer trap-handler can read the breakpoint immediate
-  // from the faulting instruction. With no guest handler installed the default
-  // SIGTRAP action terminates — the architecturally-correct outcome for BRK
-  // (and strictly better than the previous illegal-instruction SIGILL).
+  // Supply architectural siginfo at the kernel boundary, not only when we
+  // dispatch the guest handler: a ptrace observer sees the signal before that
+  // dispatch. raise()/tgkill() instead expose SI_QUEUE/SI_TKILL and sender IDs
+  // in the union where a breakpoint's faulting guest address belongs.
+  // Linux permits a thread to send kernel-style siginfo to itself. Use fresh
+  // syscall IDs (also after guest fork/clone), targeting this exact thread.
   auto* addr = ToHostAddr<const uint32_t>(pc);
   uint32_t code;
   memcpy(&code, addr, sizeof(code));
   TRACE("BRK arm64 instruction 0x%" PRIx32 " at %p -> SIGTRAP", code, addr);
-#ifdef __GLIBC__
   pid_t pid = syscall(__NR_getpid);
   pid_t tid = syscall(__NR_gettid);
-  syscall(SYS_tgkill, pid, tid, SIGTRAP);
-#else
-  raise(SIGTRAP);
-#endif
+  siginfo_t info {};
+  info.si_signo = SIGTRAP;
+  info.si_code = TRAP_BRKPT;
+  info.si_addr = ToHostAddr<void>(pc);
+  CHECK_EQ(syscall(__NR_rt_tgsigqueueinfo, pid, tid, SIGTRAP, &info), 0);
 }
 
 }  // namespace berberis

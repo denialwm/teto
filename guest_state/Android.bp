@@ -143,6 +143,12 @@ cc_test_library {
         "berberis_guest_state_headers_defaults",
     ],
     srcs: ["arm64/get_cpu_state_test.cc"],
+    // These defaults otherwise label guest_state.cc's debug header RISCV64,
+    // despite compiling it with the ARM64 CPUState layout. Match production.
+    cflags: [
+        "-UNATIVE_BRIDGE_GUEST_ARCH_RISCV64",
+        "-DNATIVE_BRIDGE_GUEST_ARCH_ARM64",
+    ],
     header_libs: ["libberberis_guest_state_arm64_headers"],
     export_header_lib_headers: ["libberberis_guest_state_arm64_headers"],
 }

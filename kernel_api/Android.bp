@@ -159,6 +159,7 @@ cc_library_static {
         "sys_ptrace_emulation.cc",
         "unistd_emulation.cc",
         "arm64/epoll_emulation.cc",
+        "arm64/ptrace_regset.cc",
         "arm64/syscall_emulation_arch.cc",
         "arm64/syscall_emulation.cc",
     ],
@@ -169,7 +170,9 @@ cc_library_static {
         "libberberis_instrument_headers",
         "libberberis_kernel_api_headers",
         "libberberis_runtime_primitives_headers",
+        "libnative_bridge_support_accessor_headers",
     ],
+    include_dirs: ["bionic/libc/platform"],
     export_header_lib_headers: ["libberberis_kernel_api_headers"],
 }
 
