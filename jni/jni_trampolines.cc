@@ -41,6 +41,7 @@
 #include "berberis/runtime_primitives/runtime_library.h"
 
 #include "guest_jni_trampolines.h"
+#include "guest_jni_table.h"
 
 // #define LOG_JNI(...) TRACE_AND_ALOGE(__VA_ARGS__)
 #define LOG_JNI(...)
@@ -395,16 +396,16 @@ std::atomic<uint32_t> g_java_vm_wrapped = {0};
 // addresses.
 std::mutex g_jni_wrap_mutex;
 
-void WrapJNIEnvTableOnce(JNIEnv* host_jni_env) {
-  if (host_jni_env == nullptr) {
-    return;
-  }
-  static auto* g_wrapped_jni_tables = new std::map<const void*, char>();
-  const void* table = *reinterpret_cast<const void* const*>(host_jni_env);
+const JNINativeInterface* GetGuestJNIEnvTable(JNIEnv* host_jni_env) {
+  static auto* g_guest_jni_tables = new std::map<const JNINativeInterface*, GuestJniTable>();
+  const auto* table = host_jni_env->functions;
   std::lock_guard<std::mutex> lock(g_jni_wrap_mutex);
-  if (g_wrapped_jni_tables->emplace(table, 0).second) {
+  auto [entry, created] = g_guest_jni_tables->try_emplace(table, *table);
+  if (created) {
     WrapJNIEnv(host_jni_env);
+    TRACE("JNI guest function table isolated: host=%p guest=%p", table, entry->second.table());
   }
+  return entry->second.table();
 }
 // endregion
 
@@ -418,7 +419,7 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
   // Wrap this host env's JNINativeInterface table the first time we see it.
   // Per-table (not a single process-global flag) so a second Java runtime's
   // fresh table — e.g. Chromium's forked sandboxed renderer — is wrapped too.
-  WrapJNIEnvTableOnce(host_jni_env);
+  const auto* guest_functions = GetGuestJNIEnvTable(host_jni_env);
   // endregion
 
   std::lock_guard<std::mutex> lock(g_jni_guard_mutex);
@@ -432,6 +433,7 @@ GuestType<JNIEnv*> ToGuestJNIEnv(JNIEnv* host_jni_env) {
 
   mapping.guest_jni_envs.emplace_back(*host_jni_env);
   JNIEnv* guest_jni_env = &mapping.guest_jni_envs.back();
+  guest_jni_env->functions = guest_functions;
   auto [unused_it1, host_to_guest_inserted] =
       mapping.host_to_guest_jni_env.try_emplace(host_jni_env, guest_jni_env);
   CHECK(host_to_guest_inserted);
