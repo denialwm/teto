@@ -1,3 +1,5 @@
+![Teto — Translation Engine with Target Optimization; Kasane Teto beside a translation diagram](assets/teto-banner.png)
+
 # teto
 
 **Translation Engine with Target Optimization**
