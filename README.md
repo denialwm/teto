@@ -1,4 +1,6 @@
-![Teto — Translation Engine with Target Optimization; Kasane Teto beside a translation diagram](assets/teto-banner.png)
+<p align="center">
+  <img src="assets/teto-banner.png" alt="Teto — Translation Engine with Target Optimization; Kasane Teto beside a translation diagram" width="100%">
+</p>
 
 # teto
 
