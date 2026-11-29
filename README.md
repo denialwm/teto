@@ -25,6 +25,19 @@ Existing `berberis_*` build targets, library filenames, symbols and properties
 remain unchanged for compatibility. The repository name does not change the
 Android source path `frameworks/libs/binary_translation`.
 
+## Builds
+
+Droidloom's release pipeline publishes each Teto commit it ships:
+**[Teto builds](https://denialwm.github.io/droidloom/teto/)**, newest first,
+with [latest.json](https://denialwm.github.io/droidloom/teto/latest.json) for
+scripts. Each archive holds the translator, its proxies and the ARM64 guest
+libraries exactly as Droidloom installs them, laid out as the system partition,
+with this repository's LICENSE and NOTICE.
+
+They are Android x86_64 libraries, not ordinary Linux programs. Each one is
+built for the Android release and AOSP CI base build in its name and loads only
+in a matching Android. `teto.json` inside names the commit and the base.
+
 ## License and provenance
 
 The original Git history and applicable upstream notices are retained. See
