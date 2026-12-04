@@ -18,6 +18,7 @@
 
 #include "gtest/gtest.h"
 
+#include <atomic>
 #include <csetjmp>
 #include <csignal>
 
@@ -25,8 +26,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "berberis/assembler/machine_code.h"
@@ -48688,9 +48692,9 @@ TEST_F(Arm64LiteTranslateRegionTest, LdNrReplicateJit) {
 TEST_F(Arm64LiteTranslateRegionTest, StxrUnderRegisterPressureJit) {
   alignas(8) uint64_t mem = 0;
   state_.cpu.x[8] = ToGuestAddr(&mem);
+  static const uint32_t ldxr = 0xc85f7d09U;  // ldxr x9, [x8]
+  Interpret(ldxr);
   state_.cpu.x[9] = 42;
-  state_.cpu.reservation_address = ToGuestAddr(&mem);
-  state_.cpu.reservation_value = 0;
   static const uint32_t c1[] = {0xc80a7d09U};  // stxr w10, x9, [x8]
   { SCOPED_TRACE("c1");
   EXPECT_TRUE(Run(c1, ToGuestAddr(c1) + sizeof(c1)));
@@ -48698,8 +48702,7 @@ TEST_F(Arm64LiteTranslateRegionTest, StxrUnderRegisterPressureJit) {
   EXPECT_EQ(mem, 42u);
   }
   static const uint32_t c2[] = {0x880afd09U};  // stlxr w10, w9, [x8]
-  state_.cpu.reservation_address = ToGuestAddr(&mem);
-  state_.cpu.reservation_value = 42;
+  Interpret(ldxr);
   { SCOPED_TRACE("c2");
   EXPECT_TRUE(Run(c2, ToGuestAddr(c2) + sizeof(c2)));
   }
@@ -50625,6 +50628,164 @@ TEST_F(Arm64LiteTranslateRegionTest, FaddpV2D) {
   std::memcpy(out, &state_.cpu.v[0], sizeof(out));
   EXPECT_EQ(out[0], 3.0);  // 1+2
   EXPECT_EQ(out[1], 7.0);  // 3+4
+}
+
+// --- Exclusive monitor -------------------------------------------------------
+// A store-exclusive must fail when another thread's store-exclusive reached the
+// location since the load-exclusive, even if the old value is back (A -> B -> A).
+// Lock-free lists without a tag depend on it: they read head->next between the
+// load and the store, and would otherwise install a stale next pointer.
+
+constexpr uint32_t kLdxrX9X8 = 0xC85F7D09U;        // ldxr x9, [x8]
+constexpr uint32_t kStxrW10X11X8 = 0xC80A7D0BU;    // stxr w10, x11, [x8]
+constexpr uint32_t kLdxpX9X12X8 = 0xC87F3109U;     // ldxp x9, x12, [x8]
+constexpr uint32_t kStxpW10X11X13X8 = 0xC82A350BU; // stxp w10, x11, x13, [x8]
+
+// Another guest thread stores `value` at `addr` with an LDXR/STXR pair.
+void StoreExclusiveFromAnotherThread(uint64_t* addr, uint64_t value) {
+  ThreadState other{};
+  other.cpu.x[8] = ToGuestAddr(addr);
+  other.cpu.x[11] = value;
+  other.cpu.insn_addr = ToGuestAddr(&kLdxrX9X8);
+  InterpretInsn(&other);
+  other.cpu.insn_addr = ToGuestAddr(&kStxrW10X11X8);
+  InterpretInsn(&other);
+  ASSERT_EQ(other.cpu.x[10], 0u);
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, StxrFailsWhenValueWasChangedAndRestored) {
+  static const uint32_t ldxr[] = {kLdxrX9X8};
+  static const uint32_t stxr[] = {kStxrW10X11X8};
+  for (bool load_jit : {false, true}) {
+    for (bool store_jit : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "load_jit=" << load_jit << " store_jit=" << store_jit);
+      alignas(16) uint64_t mem[2] = {0xA, 0};
+      state_.cpu.x[8] = ToGuestAddr(mem);
+      state_.cpu.x[11] = 0xC;
+      if (load_jit) {
+        ASSERT_TRUE(Run(ldxr, ToGuestAddr(ldxr) + sizeof(ldxr)));
+      } else {
+        Interpret(ldxr[0]);
+      }
+      ASSERT_EQ(state_.cpu.x[9], 0xAu);
+      StoreExclusiveFromAnotherThread(mem, 0xB);
+      StoreExclusiveFromAnotherThread(mem, 0xA);
+      if (store_jit) {
+        ASSERT_TRUE(Run(stxr, ToGuestAddr(stxr) + sizeof(stxr)));
+      } else {
+        Interpret(stxr[0]);
+      }
+      EXPECT_EQ(state_.cpu.x[10], 1u);
+      EXPECT_EQ(mem[0], 0xAu);
+    }
+  }
+}
+
+TEST_F(Arm64LiteTranslateRegionTest, StxpFailsWhenValueWasChangedAndRestored) {
+  static const uint32_t ldxp[] = {kLdxpX9X12X8};
+  static const uint32_t stxp[] = {kStxpW10X11X13X8};
+  for (bool jit : {false, true}) {
+    SCOPED_TRACE(testing::Message() << "jit=" << jit);
+    alignas(16) uint64_t mem[2] = {0xA, 0x1};
+    state_.cpu.x[8] = ToGuestAddr(mem);
+    state_.cpu.x[11] = 0xC;
+    state_.cpu.x[13] = 0x2;
+    if (jit) {
+      ASSERT_TRUE(Run(ldxp, ToGuestAddr(ldxp) + sizeof(ldxp)));
+    } else {
+      Interpret(ldxp[0]);
+    }
+    StoreExclusiveFromAnotherThread(mem, 0xB);
+    StoreExclusiveFromAnotherThread(mem, 0xA);
+    if (jit) {
+      ASSERT_TRUE(Run(stxp, ToGuestAddr(stxp) + sizeof(stxp)));
+    } else {
+      Interpret(stxp[0]);
+    }
+    EXPECT_EQ(state_.cpu.x[10], 1u);
+    EXPECT_EQ(mem[0], 0xAu);
+    EXPECT_EQ(mem[1], 0x1u);
+  }
+}
+
+// A lock-free stack in translated code, popped and pushed by several threads.
+// Every popped node must belong to exactly one thread: a node handed out twice
+// is what a guest allocator later reports as a double free.
+TEST_F(Arm64LiteTranslateRegionTest, LockFreeStackNeverHandsOutANodeTwice) {
+  struct alignas(16) Node {
+    uint64_t next;
+    std::atomic<int> owners;
+  };
+  static const uint32_t pop[] = {
+      0xC85FFD09U,  // ldaxr x9, [x8]
+      0xF940012AU,  // ldr x10, [x9]
+      0xC80BFD0AU,  // stlxr w11, x10, [x8]
+  };
+  static const uint32_t push[] = {
+      0xC85FFD0AU,  // ldaxr x10, [x8]
+      0xF900012AU,  // str x10, [x9]
+      0xC80BFD09U,  // stlxr w11, x9, [x8]
+  };
+  auto translate = [](const uint32_t* code, size_t n) {
+    MachineCode machine_code;
+    GuestAddr start = ToGuestAddr(code);
+    auto [ok, stop] = TryLiteTranslateRegion(
+        start, &machine_code,
+        LiteTranslateParams{.end_pc = start + n * 4, .allow_dispatch = false});
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(stop, start + n * 4);
+    return AsHostCode(GetDefaultCodePoolInstance()->Add(&machine_code));
+  };
+  HostCode pop_code = translate(pop, std::size(pop));
+  HostCode push_code = translate(push, std::size(push));
+  GuestAddr pop_end = ToGuestAddr(pop) + sizeof(pop);
+  GuestAddr push_end = ToGuestAddr(push) + sizeof(push);
+  auto* cache = TranslationCache::GetInstance();
+  cache->SetStop(pop_end);
+  cache->SetStop(push_end);
+
+  constexpr int kThreads = 4;
+  constexpr int kNodes = 2 * kThreads + 2;  // Never empty: a thread holds at most two.
+  alignas(64) static uint64_t head;
+  static Node nodes[kNodes];
+  head = 0;
+  for (Node& node : nodes) {
+    node.next = head;
+    node.owners = 0;
+    head = ToGuestAddr(&node);
+  }
+
+  std::atomic<int> shared_nodes{0};
+  std::vector<std::thread> threads;
+  for (int t = 0; t < kThreads; t++) {
+    threads.emplace_back([&] {
+      auto state = std::make_unique<ThreadState>();
+      auto run = [&](const uint32_t* code, HostCode host_code) {
+        do {
+          state->cpu.x[8] = ToGuestAddr(&head);
+          state->cpu.insn_addr = ToGuestAddr(code);
+          berberis_RunGeneratedCode(state.get(), host_code);
+        } while (state->cpu.x[11] != 0);
+      };
+      for (int i = 0; i < 300000 && shared_nodes == 0; i++) {
+        uint64_t held[2];
+        for (uint64_t& node : held) {
+          run(pop, pop_code);
+          node = state->cpu.x[9];
+          if (reinterpret_cast<Node*>(node)->owners.fetch_add(1) != 0) shared_nodes++;
+        }
+        for (uint64_t node : held) {
+          reinterpret_cast<Node*>(node)->owners.fetch_sub(1);
+          state->cpu.x[9] = node;
+          run(push, push_code);
+        }
+      }
+    });
+  }
+  for (std::thread& thread : threads) thread.join();
+  cache->TestingClearStop(pop_end);
+  cache->TestingClearStop(push_end);
+  EXPECT_EQ(shared_nodes, 0);
 }
 
 }  // namespace

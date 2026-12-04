@@ -278,13 +278,16 @@ class HeavyOptimizerFrontend {
                 Register data);
 
   // LDXR/STXR/LDAXR/STLXR (exclusive) and LDAR/STLR (acquire/release). Defined
-  // in the .cc (STXR needs basic-block manipulation for the reservation-address
-  // check and CMPXCHG status branch). Mirrors lite_translator.h::LoadStoreExclusive
-  // exactly: LDXR records cpu.reservation_address + the 64-bit cpu.reservation_value;
-  // STXR re-checks the address, does a sized LOCK CMPXCHG against the saved value,
-  // and writes status 0 (success) / 1 (fail) to Rs. Acquire/release are free on
-  // x86-TSO. The LSE atomics / pair / CAS / SWP ops in args.op still bail.
+  // in the .cc (STXR needs basic-block manipulation for the monitor checks and
+  // CMPXCHG status branch). Mirrors lite_translator.h::LoadStoreExclusive.
+  // Acquire/release are free on x86-TSO. The LSE atomics / pair / CAS / SWP ops in args.op still bail.
   void LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args, Register base);
+
+  // ExclusiveMonitor access, defined with LoadStoreExclusive.
+  [[nodiscard]] Register ExclusiveVersionAddress(Register base);
+  [[nodiscard]] Register LoadExclusiveVersion(Register base);
+  template <typename Swap>
+  void StoreExclusive(uint8_t rs, Register base, Swap&& swap);
 
   //
   // System.

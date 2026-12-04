@@ -1,3 +1,5 @@
+// Modified by the Droidloom contributors in 2026; see Git history and NOTICE.
+
 /*
  * Copyright (C) 2018 The Android Open Source Project
  *
@@ -37,6 +39,10 @@ struct ThreadState {
   // ThreadState so the guest-agnostic inline_intrinsic.h scratch path
   // type-checks for the ARM64 optimizing backend too.
   alignas(config::kScratchAreaAlign) uint8_t intrinsics_scratch_area[config::kScratchAreaSize];
+
+  // ExclusiveMonitor version the last load-exclusive saw. Belongs with
+  // cpu.reservation_address, but the AOSP header defines CPUState.
+  uint64_t reservation_version;
 
   // Guest thread pointer.
   GuestThread* thread;

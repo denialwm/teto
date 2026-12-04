@@ -28,6 +28,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/heavy_optimizer/arm64/heavy_optimize_region.h"
+#include "berberis/runtime_primitives/exclusive_monitor.h"
 #include "berberis/runtime_primitives/platform.h"
 #include "berberis/runtime_primitives/translation_cache.h"
 #include "berberis/test_utils/scoped_exec_region.h"
@@ -13036,6 +13037,7 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Stxp64Success) {
   state_.cpu.x[1] = 0xBBBBBBBBBBBBBBBBULL;  // new.hi
   state_.cpu.x[2] = ToGuestAddr(&buf);
   state_.cpu.reservation_address = ToGuestAddr(&buf);
+  state_.reservation_version = ExclusiveMonitor::Load(ToGuestAddr(&buf));
   state_.cpu.reservation_value =
       (static_cast<unsigned __int128>(0x2222222222222222ULL) << 64) | 0x1111111111111111ULL;
   state_.cpu.insn_addr = ToGuestAddr(code);
@@ -17699,6 +17701,48 @@ TEST_F(Arm64HeavyOptimizerFrontendTest, Sha1Ops) {
   EXPECT_EQ(lane32(0, 1), 0u);
   EXPECT_EQ(lane32(0, 2), 0u);
   EXPECT_EQ(lane32(0, 3), 0u);
+}
+
+// A store-exclusive fails when another thread's store-exclusives changed the
+// value and put it back. See ExclusiveMonitor and the lite-translator twin.
+TEST_F(Arm64HeavyOptimizerFrontendTest, StoreExclusiveFailsWhenValueWasChangedAndRestored) {
+  static const uint32_t kLdxr = 0xC85F7D09U;               // ldxr x9, [x8]
+  static const uint32_t kStxr = 0xC80A7D0BU;               // stxr w10, x11, [x8]
+  static const uint32_t kLoads[] = {kLdxr, 0xC87F3109U};   // ldxp x9, x12, [x8]
+  static const uint32_t kStores[] = {kStxr, 0xC82A350BU};  // stxp w10, x11, x13, [x8]
+  for (int pair = 0; pair < 2; pair++) {
+    for (bool restored : {false, true}) {
+      SCOPED_TRACE(testing::Message() << "pair=" << pair << " restored=" << restored);
+      alignas(16) uint64_t mem[2] = {0xA, 0x1};
+      auto run = [&](const uint32_t& insn) {
+        state_.cpu.insn_addr = ToGuestAddr(&insn);
+        ASSERT_TRUE(RunOneInstruction(&state_, ToGuestAddr(&insn) + sizeof(insn)));
+      };
+      state_.cpu.x[8] = ToGuestAddr(mem);
+      state_.cpu.x[11] = 0xC;
+      state_.cpu.x[13] = 0x2;
+      run(kLoads[pair]);
+      EXPECT_EQ(state_.cpu.x[9], 0xAu);
+      if (restored) {
+        for (uint64_t value : {0xB, 0xA}) {
+          ThreadState other{};
+          other.cpu.x[8] = ToGuestAddr(mem);
+          other.cpu.x[11] = value;
+          other.cpu.insn_addr = ToGuestAddr(&kLdxr);
+          InterpretInsn(&other);
+          other.cpu.insn_addr = ToGuestAddr(&kStxr);
+          InterpretInsn(&other);
+          ASSERT_EQ(other.cpu.x[10], 0u);
+        }
+      }
+      run(kStores[pair]);
+      EXPECT_EQ(state_.cpu.x[10], restored ? 1u : 0u);
+      EXPECT_EQ(mem[0], restored ? 0xAu : 0xCu);
+      // The store ended the exclusive access, so a second one fails.
+      run(kStores[pair]);
+      EXPECT_EQ(state_.cpu.x[10], 1u);
+    }
+  }
 }
 
 }  // namespace berberis

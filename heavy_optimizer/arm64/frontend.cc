@@ -27,12 +27,14 @@
 #include "berberis/assembler/x86_64.h"
 #include "berberis/backend/common/machine_ir.h"
 #include "berberis/backend/x86_64/machine_ir.h"
+#include "berberis/base/bit_util.h"
 #include "berberis/base/checks.h"
 #include "berberis/base/config.h"
 #include "berberis/base/config_globals.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
+#include "berberis/runtime_primitives/exclusive_monitor.h"
 
 namespace berberis {
 
@@ -1391,18 +1393,112 @@ void HeavyOptimizerFrontend::EmitFcvtz(const Decoder::FpIntConvArgs& args,
 //     same guest under tagged pointers.
 //   * LDAR/STLR: x86-TSO gives acquire/release for plain loads/stores, so they
 //     are a plain sized Load()/Store() (both emit fault recovery internally).
-//   * LDXR/LDAXR: Load() the value, then record cpu.reservation_address = base
-//     and cpu.reservation_value = value (64-bit slot, matching the lite tier and
-//     interpreter; only LDXP/STXP use the full 128-bit width).
-//   * STXR/STLXR: if cpu.reservation_address still equals base, do a sized
-//     LOCK CMPXCHG of the saved reservation_value (expected, in the accumulator)
-//     against [base] with Rt as the new value; clear cpu.reservation_address;
-//     Rs gets 0 on CMPXCHG success (ZF=1), 1 on CMPXCHG failure or address
-//     mismatch. XZR (reg 31) reads as 0 / discards writes.
-// This deliberately reuses the lite tier's reservation_address + reservation_value
-// + plain CMPXCHG monitor model (NOT the riscv64 heavy tier's
-// MemoryRegionReservation owner-tracking model), so the heavy, lite, and
-// interpreter tiers share one monitor scheme for the same guest.
+//   * LDXR/LDAXR: read the ExclusiveMonitor version, Load() the value, then
+//     record both with cpu.reservation_address = base (64-bit value slot,
+//     matching the lite tier and interpreter; only LDXP/STXP use all 128 bits).
+//   * STXR/STLXR: see StoreExclusive. XZR (reg 31) reads as 0 / discards writes.
+// The heavy, lite, and interpreter tiers share this one monitor scheme for the
+// same guest (the riscv64 tiers use MemoryRegionReservation).
+Register HeavyOptimizerFrontend::ExclusiveVersionAddress(Register base) {
+  Register offset =
+      std::get<0>(Gen<x86_64::ShrqRegImm, kNoSSA>(Copy(base), ExclusiveMonitor::kAddressShift));
+  offset = std::get<0>(Gen<x86_64::AndqRegImm, kNoSSA>(offset, ExclusiveMonitor::kOffsetMask));
+  Register versions = GetImm(bit_cast<uint64_t>(ExclusiveMonitor::Versions()));
+  return std::get<0>(Gen<x86_64::AddqRegReg, kNoSSA>(offset, versions));
+}
+
+Register HeavyOptimizerFrontend::LoadExclusiveVersion(Register base) {
+  Register version =
+      std::get<0>(Gen<x86_64::MovqRegOp>({.base = ExclusiveVersionAddress(base)}));
+  return std::get<0>(Gen<x86_64::AndqRegImm, kNoSSA>(version, int32_t{-2}));
+}
+
+// `swap` emits the LOCK CMPXCHG of guest memory at `base` against the reserved
+// value and returns its host flags. It runs when this thread's last
+// load-exclusive was at `base` and no other store-exclusive came since. Rs gets
+// 0 when it stored, otherwise 1. The reservation always ends.
+//
+// The status vreg is written only in the two terminal predecessors of the merge
+// block, never in the entry block, so its live range is the simple
+// two-def/one-use shape the lifetime analyzer expects.
+//
+// No fault-recovery split around the swap (unlike Load()/Store()): a prior
+// load-exclusive already faulted in this page, so a fault is pathological.
+// Splitting the block would also strand the FLAGS output across the recovery edge.
+template <typename Swap>
+void HeavyOptimizerFrontend::StoreExclusive(uint8_t rs, Register base, Swap&& swap) {
+  const int32_t resv_addr_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address));
+  const int32_t resv_version_off = static_cast<int32_t>(offsetof(ThreadState, reservation_version));
+
+  Register resv_addr =
+      std::get<0>(Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_addr_off}));
+  builder_.GenPutImm(resv_addr_off, 0);
+
+  Register status = AllocTempReg();
+  auto* ir = builder_.ir();
+  MachineBasicBlock* match_bb = ir->NewBasicBlock();       // reservation addr matches base
+  MachineBasicBlock* locked_bb = ir->NewBasicBlock();      // the version is still ours
+  MachineBasicBlock* stored_bb = ir->NewBasicBlock();      // the swap stored
+  MachineBasicBlock* not_stored_bb = ir->NewBasicBlock();  // the value had changed
+  MachineBasicBlock* fail_bb = ir->NewBasicBlock();
+  MachineBasicBlock* merge_bb = ir->NewBasicBlock();
+
+  ir->AddEdge(builder_.bb(), match_bb);
+  ir->AddEdge(builder_.bb(), fail_bb);
+  builder_.Gen<PseudoCondBranch>(x86_64::Assembler::Condition::kNotEqual,
+                                 fail_bb,
+                                 match_bb,
+                                 std::get<0>(Gen<x86_64::CmpqRegReg>(resv_addr, base)));
+
+  // Take the version the load-exclusive saw.
+  builder_.StartBasicBlock(match_bb);
+  Register version_address = ExclusiveVersionAddress(base);
+  Register version = std::get<0>(
+      Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_version_off}));
+  Register locked = std::get<0>(Gen<x86_64::AddqRegImm, kNoSSA>(Copy(version), int32_t{1}));
+  auto [unused_rax, lock_flags] =
+      Gen<x86_64::LockCmpXchgqRegOpReg>(version, {.base = version_address}, locked);
+  UNUSED_ARGS(unused_rax);
+  ir->AddEdge(builder_.bb(), locked_bb);
+  ir->AddEdge(builder_.bb(), fail_bb);
+  builder_.Gen<PseudoCondBranch>(
+      x86_64::Assembler::Condition::kNotZero, fail_bb, locked_bb, lock_flags);
+
+  builder_.StartBasicBlock(locked_bb);
+  Register swap_flags = swap();
+  ir->AddEdge(builder_.bb(), stored_bb);
+  ir->AddEdge(builder_.bb(), not_stored_bb);
+  builder_.Gen<PseudoCondBranch>(
+      x86_64::Assembler::Condition::kNotZero, not_stored_bb, stored_bb, swap_flags);
+
+  // Release the version, advanced. status = 0 (XOR self, with a PseudoDef to
+  // seat the value).
+  builder_.StartBasicBlock(stored_bb);
+  Register advanced = std::get<0>(Gen<x86_64::AddqRegImm, kNoSSA>(Copy(locked), int32_t{1}));
+  builder_.Gen<x86_64::MovqOpReg>({.base = version_address}, advanced);
+  builder_.Gen<PseudoDefReg>(status);
+  builder_.Gen<x86_64::XorqRegReg>(status, status, GetFlagsRegister());
+  ir->AddEdge(stored_bb, merge_bb);
+  builder_.Gen<PseudoBranch>(merge_bb);
+
+  // Release the version as it was.
+  builder_.StartBasicBlock(not_stored_bb);
+  Register unchanged = std::get<0>(Gen<x86_64::SubqRegImm, kNoSSA>(Copy(locked), int32_t{1}));
+  builder_.Gen<x86_64::MovqOpReg>({.base = version_address}, unchanged);
+  ir->AddEdge(not_stored_bb, fail_bb);
+  builder_.Gen<PseudoBranch>(fail_bb);
+
+  builder_.StartBasicBlock(fail_bb);
+  builder_.Gen<x86_64::MovqRegImm>(status, int64_t{1});
+  ir->AddEdge(fail_bb, merge_bb);
+  builder_.Gen<PseudoBranch>(merge_bb);
+
+  builder_.StartBasicBlock(merge_bb);
+  if (rs != 31) {
+    SetReg(rs, status);
+  }
+}
+
 void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiveArgs& args,
                                                 Register base) {
   if (!success()) {
@@ -1414,6 +1510,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
   auto lss = static_cast<Decoder::LoadStoreSize>(args.size);
   const int32_t resv_addr_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_address));
   const int32_t resv_val_off = static_cast<int32_t>(offsetof(ThreadState, cpu.reservation_value));
+  const int32_t resv_version_off = static_cast<int32_t>(offsetof(ThreadState, reservation_version));
 
   switch (args.op) {
     case Decoder::AtomicOp::kLdar: {
@@ -1442,7 +1539,8 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
     }
 
     case Decoder::AtomicOp::kLdxr: {
-      // Load-exclusive: load the value, then record the reservation.
+      // Load-exclusive: load the version and the value, then record both.
+      Register version = LoadExclusiveVersion(base);
       Register res = Load(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
       if (!success()) {
         return;
@@ -1454,6 +1552,8 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
       // tier does; the single-register forms only ever use 64 bits).
       builder_.Gen<x86_64::MovqOpReg>(
           {.base = x86_64::kMachineRegRBP, .disp = resv_val_off}, res);
+      builder_.Gen<x86_64::MovqOpReg>(
+          {.base = x86_64::kMachineRegRBP, .disp = resv_version_off}, version);
       if (args.rt != 31) {
         SetReg(args.rt, res);
       }
@@ -1461,97 +1561,33 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
     }
 
     case Decoder::AtomicOp::kStxr: {
-      // Store-exclusive: compare-and-swap against the reservation. Structured to
-      // mirror the riscv64 heavy frontend's MemoryRegionReservationExchange: the
-      // status vreg (result) is written only in the two terminal predecessors of
-      // the merge block (XOR -> 0 on success, MOVQ #1 on failure), never in the
-      // entry block, so its live range is the simple two-def/one-use shape the
-      // lifetime analyzer expects.
       Register new_val = (args.rt != 31) ? GetReg(args.rt) : GetImm(0);
-      Register resv_addr =
-          std::get<0>(Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_addr_off}));
       if (!success()) {
         return;
       }
-
-      // Clear the reservation (STXR always clears, success or not).
-      builder_.GenPutImm(resv_addr_off, 0);
-
-      Register status = AllocTempReg();
-      auto* ir = builder_.ir();
-      auto* cur_bb = builder_.bb();
-      MachineBasicBlock* match_bb = ir->NewBasicBlock();   // reservation addr matches base
-      MachineBasicBlock* fail_bb = ir->NewBasicBlock();    // addr mismatch or CMPXCHG fail
-      MachineBasicBlock* swap_ok_bb = ir->NewBasicBlock();  // CMPXCHG succeeded
-      MachineBasicBlock* merge_bb = ir->NewBasicBlock();
-      ir->AddEdge(cur_bb, match_bb);
-      ir->AddEdge(cur_bb, fail_bb);
-
-      // if (reservation_address != base) goto fail_bb (status = 1).
-      builder_.Gen<PseudoCondBranch>(
-          x86_64::Assembler::Condition::kNotEqual,
-          fail_bb,
-          match_bb,
-          std::get<0>(Gen<x86_64::CmpqRegReg>(resv_addr, base)));
-
-      // --- match path: sized LOCK CMPXCHG(expected, [base], new_val). ---
-      builder_.StartBasicBlock(match_bb);
-      // Load the expected value (saved reservation) into the CMPXCHG accumulator.
-      Register expected =
-          std::get<0>(Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
-      Register host_flags;
-      switch (args.size) {
-        case 0:
-          std::tie(expected, host_flags) =
-              Gen<x86_64::LockCmpXchgbRegOpReg>(expected, {.base = base}, new_val);
-          break;
-        case 1:
-          std::tie(expected, host_flags) =
-              Gen<x86_64::LockCmpXchgwRegOpReg>(expected, {.base = base}, new_val);
-          break;
-        case 2:
-          std::tie(expected, host_flags) =
-              Gen<x86_64::LockCmpXchglRegOpReg>(expected, {.base = base}, new_val);
-          break;
-        case 3:
-          std::tie(expected, host_flags) =
-              Gen<x86_64::LockCmpXchgqRegOpReg>(expected, {.base = base}, new_val);
-          break;
-        default:
-          UndefinedReturningVoid();
-          return;
+      if (args.size > 3) {
+        UndefinedReturningVoid();
+        return;
       }
-      // No fault-recovery split here (unlike Load()/Store()): the CMPXCHG runs
-      // only when reservation_address == base, i.e. a prior LDXR already faulted
-      // in this page, so a fault is pathological. Splitting the block would also
-      // strand the CMPXCHG's FLAGS output across the recovery edge. This mirrors
-      // the riscv64 heavy frontend's MemoryRegionReservationExchange, which also
-      // omits recovery around the swap CMPXCHG.
-
-      // ZF=0 (kNotZero) means CMPXCHG failed -> fail_bb (status = 1); ZF=1 ->
-      // swap_ok_bb (status = 0).
-      ir->AddEdge(builder_.bb(), fail_bb);
-      ir->AddEdge(builder_.bb(), swap_ok_bb);
-      builder_.Gen<PseudoCondBranch>(
-          x86_64::Assembler::Condition::kNotZero, fail_bb, swap_ok_bb, host_flags);
-
-      // --- success: status = 0 (XOR self, with a PseudoDef to seat the value). ---
-      builder_.StartBasicBlock(swap_ok_bb);
-      builder_.Gen<PseudoDefReg>(status);
-      builder_.Gen<x86_64::XorqRegReg>(status, status, GetFlagsRegister());
-      ir->AddEdge(swap_ok_bb, merge_bb);
-      builder_.Gen<PseudoBranch>(merge_bb);
-
-      // --- failure (addr mismatch or CMPXCHG miss): status = 1. ---
-      builder_.StartBasicBlock(fail_bb);
-      builder_.Gen<x86_64::MovqRegImm>(status, int64_t{1});
-      ir->AddEdge(fail_bb, merge_bb);
-      builder_.Gen<PseudoBranch>(merge_bb);
-
-      builder_.StartBasicBlock(merge_bb);
-      if (args.rs != 31) {
-        SetReg(args.rs, status);
-      }
+      StoreExclusive(args.rs, base, [&] {
+        // The expected value goes into the CMPXCHG accumulator.
+        Register expected = std::get<0>(
+            Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
+        switch (args.size) {
+          case 0:
+            return std::get<1>(
+                Gen<x86_64::LockCmpXchgbRegOpReg>(expected, {.base = base}, new_val));
+          case 1:
+            return std::get<1>(
+                Gen<x86_64::LockCmpXchgwRegOpReg>(expected, {.base = base}, new_val));
+          case 2:
+            return std::get<1>(
+                Gen<x86_64::LockCmpXchglRegOpReg>(expected, {.base = base}, new_val));
+          default:
+            return std::get<1>(
+                Gen<x86_64::LockCmpXchgqRegOpReg>(expected, {.base = base}, new_val));
+        }
+      });
       return;
     }
 
@@ -2016,6 +2052,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
       // monitor (reservation_address = base, reservation_value = the full pair).
       // Mirrors lite_translator_int_carry_excl.inc's kLdxp. x86 TSO gives
       // acquire order for free, so LDAXP needs no extra fence.
+      Register version = LoadExclusiveVersion(base);
       if (args.size == 2) {
         // 32-bit pair: a single aligned 64-bit load is atomic on x86.
         Register pair = std::get<0>(Gen<x86_64::MovqRegOp>({.base = base}));
@@ -2025,6 +2062,8 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
             {.base = x86_64::kMachineRegRBP, .disp = resv_addr_off}, base);
         builder_.Gen<x86_64::MovqOpReg>(
             {.base = x86_64::kMachineRegRBP, .disp = resv_val_off}, pair);
+        builder_.Gen<x86_64::MovqOpReg>(
+            {.base = x86_64::kMachineRegRBP, .disp = resv_version_off}, version);
         if (args.rt != 31) {
           // Rt = low 32, zero-extended (Movl clears the upper 32).
           SetReg(args.rt, std::get<0>(Gen<x86_64::MovlRegReg>(pair)));
@@ -2056,6 +2095,8 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
             {.base = x86_64::kMachineRegRBP, .disp = resv_val_off}, old_lo);
         builder_.Gen<x86_64::MovqOpReg>(
             {.base = x86_64::kMachineRegRBP, .disp = resv_val_off + 8}, old_hi);
+        builder_.Gen<x86_64::MovqOpReg>(
+            {.base = x86_64::kMachineRegRBP, .disp = resv_version_off}, version);
         if (args.rt != 31) {
           SetReg(args.rt, old_lo);
         }
@@ -2069,17 +2110,7 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
     }
 
     case Decoder::AtomicOp::kStxp: {
-      // STXP/STLXP (store-exclusive pair). Stores Rt:Rt2 atomically iff the
-      // monitor still holds the value LDXP read (an exact compare-and-swap
-      // against reservation_value); reports success(0)/failure(1) in Rs and
-      // clears the reservation. Mirrors lite's kStxp and the single-register
-      // STXR structure: the status vreg is written only in the terminal
-      // predecessors of the merge block (never in the entry block), so its live
-      // range keeps the two-def/one-use shape the lifetime analyzer expects, and
-      // — like STXR — the CMPXCHG's FLAGS feed the status branch, so NO recovery
-      // split wraps the CMPXCHG (a split would strand the FLAGS across the edge;
-      // and a faulting STXP is pathological because a prior LDXP already
-      // validated the address when it armed the reservation).
+      // STXP/STLXP (store-exclusive pair): STXR for Rt:Rt2.
       if (args.size == 2) {
         // 32-bit pair: new = (Rt2_lo32 << 32) | Rt_lo32; single 64-bit CAS
         // against the reserved 64-bit value.
@@ -2090,104 +2121,28 @@ void HeavyOptimizerFrontend::LoadStoreExclusive(const Decoder::LoadStoreExclusiv
           hi = std::get<0>(Gen<x86_64::ShlqRegImm, kNoSSA>(hi, int8_t{32}));
           new_val = std::get<0>(Gen<x86_64::OrqRegReg, kNoSSA>(new_val, hi));
         }
-        Register resv_addr = std::get<0>(
-            Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_addr_off}));
-        builder_.GenPutImm(resv_addr_off, 0);  // STXP always clears the reservation.
-
-        Register status = AllocTempReg();
-        auto* ir = builder_.ir();
-        auto* cur_bb = builder_.bb();
-        MachineBasicBlock* match_bb = ir->NewBasicBlock();
-        MachineBasicBlock* fail_bb = ir->NewBasicBlock();
-        MachineBasicBlock* swap_ok_bb = ir->NewBasicBlock();
-        MachineBasicBlock* merge_bb = ir->NewBasicBlock();
-        ir->AddEdge(cur_bb, match_bb);
-        ir->AddEdge(cur_bb, fail_bb);
-        builder_.Gen<PseudoCondBranch>(
-            x86_64::Assembler::Condition::kNotEqual, fail_bb, match_bb,
-            std::get<0>(Gen<x86_64::CmpqRegReg>(resv_addr, base)));
-
-        builder_.StartBasicBlock(match_bb);
-        Register expected = std::get<0>(
-            Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
-        auto [unused_rax, host_flags] =
-            Gen<x86_64::LockCmpXchgqRegOpReg>(expected, {.base = base}, new_val);
-        UNUSED_ARGS(unused_rax);
-        ir->AddEdge(builder_.bb(), fail_bb);
-        ir->AddEdge(builder_.bb(), swap_ok_bb);
-        builder_.Gen<PseudoCondBranch>(
-            x86_64::Assembler::Condition::kNotZero, fail_bb, swap_ok_bb, host_flags);
-
-        builder_.StartBasicBlock(swap_ok_bb);
-        builder_.Gen<PseudoDefReg>(status);
-        builder_.Gen<x86_64::XorqRegReg>(status, status, GetFlagsRegister());
-        ir->AddEdge(swap_ok_bb, merge_bb);
-        builder_.Gen<PseudoBranch>(merge_bb);
-
-        builder_.StartBasicBlock(fail_bb);
-        builder_.Gen<x86_64::MovqRegImm>(status, int64_t{1});
-        ir->AddEdge(fail_bb, merge_bb);
-        builder_.Gen<PseudoBranch>(merge_bb);
-
-        builder_.StartBasicBlock(merge_bb);
-        if (args.rs != 31) {
-          SetReg(args.rs, status);
-        }
+        StoreExclusive(args.rs, base, [&] {
+          Register expected = std::get<0>(
+              Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
+          return std::get<1>(
+              Gen<x86_64::LockCmpXchgqRegOpReg>(expected, {.base = base}, new_val));
+        });
         return;
       }
       if (args.size == 3) {
         // 64-bit pair via LOCK CMPXCHG16B: expected = reservation_value
-        // (RDX:RAX), desired = Rt:Rt2 (RCX:RBX). Guard on reservation_address ==
-        // base; on mismatch the store fails without touching memory.
+        // (RDX:RAX), desired = Rt:Rt2 (RCX:RBX).
         Register des_lo = (args.rt != 31) ? GetReg(args.rt) : GetImm(0);
         Register des_hi = (args.rt2 != 31) ? GetReg(args.rt2) : GetImm(0);
-        Register resv_addr = std::get<0>(
-            Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_addr_off}));
-        builder_.GenPutImm(resv_addr_off, 0);  // STXP always clears the reservation.
-
-        Register status = AllocTempReg();
-        auto* ir = builder_.ir();
-        auto* cur_bb = builder_.bb();
-        MachineBasicBlock* match_bb = ir->NewBasicBlock();
-        MachineBasicBlock* fail_bb = ir->NewBasicBlock();
-        MachineBasicBlock* swap_ok_bb = ir->NewBasicBlock();
-        MachineBasicBlock* merge_bb = ir->NewBasicBlock();
-        ir->AddEdge(cur_bb, match_bb);
-        ir->AddEdge(cur_bb, fail_bb);
-        builder_.Gen<PseudoCondBranch>(
-            x86_64::Assembler::Condition::kNotEqual, fail_bb, match_bb,
-            std::get<0>(Gen<x86_64::CmpqRegReg>(resv_addr, base)));
-
-        builder_.StartBasicBlock(match_bb);
-        // expected = reservation_value (low @ resv_val_off, high @ +8).
-        Register exp_lo = std::get<0>(
-            Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
-        Register exp_hi = std::get<0>(Gen<x86_64::MovqRegOp>(
-            {.base = x86_64::kMachineRegRBP, .disp = resv_val_off + 8}));
-        auto res = Gen<x86_64::LockCmpXchg16bRegRegRegRegOp>(
-            exp_lo, exp_hi, des_lo, des_hi, {.base = base});
-        Register host_flags = res[2];  // FLAGS (== GetFlagsRegister())
-        // No recovery split here (like STXR): FLAGS feed the status branch.
-        ir->AddEdge(builder_.bb(), fail_bb);
-        ir->AddEdge(builder_.bb(), swap_ok_bb);
-        builder_.Gen<PseudoCondBranch>(
-            x86_64::Assembler::Condition::kNotZero, fail_bb, swap_ok_bb, host_flags);
-
-        builder_.StartBasicBlock(swap_ok_bb);
-        builder_.Gen<PseudoDefReg>(status);
-        builder_.Gen<x86_64::XorqRegReg>(status, status, GetFlagsRegister());
-        ir->AddEdge(swap_ok_bb, merge_bb);
-        builder_.Gen<PseudoBranch>(merge_bb);
-
-        builder_.StartBasicBlock(fail_bb);
-        builder_.Gen<x86_64::MovqRegImm>(status, int64_t{1});
-        ir->AddEdge(fail_bb, merge_bb);
-        builder_.Gen<PseudoBranch>(merge_bb);
-
-        builder_.StartBasicBlock(merge_bb);
-        if (args.rs != 31) {
-          SetReg(args.rs, status);
-        }
+        StoreExclusive(args.rs, base, [&] {
+          // expected = reservation_value (low @ resv_val_off, high @ +8).
+          Register exp_lo = std::get<0>(
+              Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off}));
+          Register exp_hi = std::get<0>(
+              Gen<x86_64::MovqRegOp>({.base = x86_64::kMachineRegRBP, .disp = resv_val_off + 8}));
+          return std::get<2>(Gen<x86_64::LockCmpXchg16bRegRegRegRegOp>(
+              exp_lo, exp_hi, des_lo, des_hi, {.base = base}));
+        });
         return;
       }
       UndefinedReturningVoid();

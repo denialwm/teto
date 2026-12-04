@@ -1,3 +1,5 @@
+// Modified by the Droidloom contributors in 2026; see Git history and NOTICE.
+
 /*
  * Copyright (C) 2026 utzcoz
  *
@@ -23,6 +25,7 @@
 
 #include "berberis/assembler/common.h"
 #include "berberis/assembler/x86_64.h"
+#include "berberis/base/bit_util.h"
 #include "berberis/base/checks.h"
 #include "berberis/base/macros.h"
 #include "berberis/decoder/arm64/decoder.h"
@@ -30,6 +33,7 @@
 #include "berberis/guest_state/guest_addr.h"
 #include "berberis/guest_state/guest_state.h"
 #include "berberis/lite_translator/lite_translate_region.h"
+#include "berberis/runtime_primitives/exclusive_monitor.h"
 #include "berberis/runtime_primitives/platform.h"
 
 #include "allocator.h"
