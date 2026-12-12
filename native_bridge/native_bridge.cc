@@ -179,32 +179,6 @@ void* NdktNativeBridge::LoadLibrary(const char* libpath,
   static bool init_finalized = FinalizeInit();
   UNUSED(init_finalized);
 
-  // region digitalis
-  // In-APK path fast path: when libpath is "<apk>!/<entry>" (Qt 6 apps that
-  // ship native libs inside base.apk), the guest linker's own load of that
-  // path is known to either fail fast (sister Qt 6 libs) or hang for >30 s
-  // (observed with libQt6Widgets in VulkanCapsViewer 4.11 — first-launch
-  // extraction inside the guest linker). Either way, the eventual successful
-  // load is via our host-side ExtractInApkLibToCache + cache-path reload.
-  // Skip the broken guest-linker `!/` attempt entirely and extract first.
-  // This also turns the previously-hanging Widgets case into a one-time
-  // host-side ZIP extract + a normal cache-path dlopen.
-#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  if (libpath != nullptr && strstr(libpath, "!/") != nullptr) {
-    std::string extracted = berberis::ExtractInApkLibToCache(libpath);
-    if (!extracted.empty()) {
-      void* cached = LoadGuestLibrary(extracted.c_str(), flags, ns);
-      if (cached != nullptr) {
-        return cached;
-      }
-      const char* cache_err = guest_loader_->DlError();
-      DIGITALIS_LOG("LoadGuestLibrary for extracted %s failed: %s",
-                    extracted.c_str(), cache_err ? cache_err : "(no error)");
-    }
-  }
-#endif  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
-  // endregion
-
   void* handle = LoadGuestLibrary(libpath, flags, ns);
   if (handle != nullptr) {
     return handle;
@@ -215,6 +189,27 @@ void* NdktNativeBridge::LoadLibrary(const char* libpath,
     const char* guest_err = guest_loader_->DlError();
     DIGITALIS_LOG("LoadGuestLibrary FAILED for %s: %s", libpath, guest_err ? guest_err : "(no error)");
   }
+  // In-APK path fallback: when the guest linker cannot load "<apk>!/<entry>"
+  // (Qt 6 apps that ship native libs inside base.apk), extract the entry to the
+  // app's cache and load that copy. Only after the linker failed: a library
+  // loaded from the extracted copy and dlopened again by the app is a second
+  // image, since the linker matches a library without DT_SONAME by its file,
+  // and a global set in one image's JNI_OnLoad stays empty in the other
+  // (CRIWARE's JavaVM, droidloom#105).
+#if defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
+  if (libpath != nullptr && strstr(libpath, "!/") != nullptr) {
+    std::string extracted = berberis::ExtractInApkLibToCache(libpath);
+    if (!extracted.empty()) {
+      handle = LoadGuestLibrary(extracted.c_str(), flags, ns);
+      if (handle != nullptr) {
+        return handle;
+      }
+      const char* cache_err = guest_loader_->DlError();
+      DIGITALIS_LOG("LoadGuestLibrary for extracted %s failed: %s",
+                    extracted.c_str(), cache_err ? cache_err : "(no error)");
+    }
+  }
+#endif  // defined(NATIVE_BRIDGE_GUEST_ARCH_ARM64)
   // endregion
 
   // http://b/206676167: Do not fallback to host for libRS.so
